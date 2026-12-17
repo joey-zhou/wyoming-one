@@ -1,0 +1,30 @@
+services:
+  wyoming-one:
+    image: ghcr.io/joey-zhou/wyoming-one:latest
+    container_name: wyoming-one
+    restart: unless-stopped
+    ports:
+      - "${WYOMING_PORT:-10400}:10400"
+      - "${VOICE_SUPPORT_PORT:-10900}:10900"
+      - "${HUD_PORT:-8090}:8090"
+    environment:
+      WYOMING_ONE_MODELS_DIR: /app/models
+      WYOMING_ONE_DATA_DIR: /app/data
+      WYOMING_ONE_SPEAKER_THRESHOLD: ${WYOMING_ONE_SPEAKER_THRESHOLD:-0.62}
+    volumes:
+      - ./models:/app/models
+      - ./data:/app/data
+    mem_limit: 512m
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:2026.12
+    container_name: wyoming-one-ha-dev
+    restart: unless-stopped
+    ports:
+      - "${HA_PORT:-8123}:8123"
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./ha-config:/config
+    depends_on:
+      - wyoming-one

@@ -1,0 +1,21 @@
+[package]
+name = "wyoming-one"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+authors = ["JoeyZhou"]
+license = "Apache-2.0"
+description = "All-in-one single-binary Rust CPU ONNX voice engine for Home Assistant 2026.12 Next-Gen Voice and Wyoming protocol (ASR, Kokoro TTS, household speaker ID, and live latency debugger)."
+repository = "https://github.com/joey-zhou/wyoming-one"
+keywords = ["wyoming", "home-assistant", "onnx", "kokoro", "voice"]
+categories = ["multimedia::audio", "command-line-utilities"]
+
+[dependencies]
+# Core dependencies (tokio, axum, serde, ort / sherpa-rs) are added from crates.io as milestones land.
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "z"
+codegen-units = 1
+panic = "abort"

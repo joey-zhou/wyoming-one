@@ -1,0 +1,150 @@
+# wyoming-one
+
+<p align="center">
+  <strong>面向 Home Assistant 2026.12 下一代语音与 Wyoming 协议的单二进制 Rust 纯 CPU ONNX 语音引擎——不足 200 MB 内存一体集成快准 ASR、Kokoro-82M 拟人 TTS、家庭声纹权限拦截与实时毫秒瀑布调试台。</strong>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.82%2B-orange?logo=rust" />
+  <img alt="Memory" src="https://img.shields.io/badge/内存占用-%3C200MB-0F766E" />
+  <img alt="Home Assistant" src="https://img.shields.io/badge/Home%20Assistant-2026.12%20Voice-18BCF2?logo=homeassistant" />
+  <img alt="ONNX CPU" src="https://img.shields.io/badge/推理引擎-纯%20CPU%20ONNX-2563EB" />
+  <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue" />
+</p>
+
+---
+
+> **独立社区项目声明**：`wyoming-one` 是面向 Home Assistant `2026.12` 与 Open Home Foundation `Wyoming` / `Voice Support` 协议打造的**独立开源本地语音引擎**，非 Nabu Casa 或 Open Home Foundation 官方项目。  
+> **项目状态**：当前处于仓库骨架与协议对齐阶段，Rust CPU ONNX 管线、Voice Support `:10900` 适配与内嵌 Vue 3 延迟调试台正在持续开发中，欢迎 Star / Watch 关注。
+
+## 为什么需要 `wyoming-one`？
+
+Home Assistant **2026.12** 正式推出下一代本地语音预览（通过 `:10900` 端口的 `Voice Support` 实现服务端二次唤醒核验与一口气说完指令），ESP32-S3 / Voice PE / 改造 Echo / Android 平板等本地语音卫星全面爆发。但家庭自托管本地语音后端仍存在四大核心痛点：
+
+1. **5 个 Python 容器的内存地狱**：拼装 `wyoming-faster-whisper`、`wyoming-piper`、`wyoming-openwakeword`、声纹代理与 `app-voice-support` 往往在树莓派、N100 小主机或 NAS 上狂吃 **3–4 GB 内存**。
+2. **传统 Piper 音色偏机械**：默认开源 TTS 音色已明显落后于新一代纯 CPU 毫秒级神经语音模型（如 Apache-2.0 的 **Kokoro-82M**）。
+3. **缺少家庭声纹身份识别**：原生本地管线无法分辨“谁在说话”，无法做到父母可开锁/查日程、儿童或访客发出敏感指令自动拦截。
+4. **延迟黑盒与停顿误截断**：一旦本地语音耗时飙到 3–5 秒或中间略微停顿就被截断（如“帮我关掉……呃……厨房的灯”），缺少实时原声波形与逐阶段毫秒瀑布图来一眼定位瓶颈。
+
+`wyoming-one` 用**单个 `<200MB` 内存 Rust 二进制 / 单 Docker 容器**统管全部本地语音链路，原生同时支持 **Wyoming（`:10400`）** 与 **Home Assistant 2026.12 Voice Support（`:10900`）**，严格采用 **Clean-Room Apache-2.0 / MIT 纯 CPU ONNX 权重**，并内嵌 **Vue 3 实时波形与毫秒瀑布调试台**。
+
+### 与传统多容器 Python Wyoming 方案对比
+
+| 对比维度 | 传统多容器 Python Wyoming 方案 | `wyoming-one` |
+|---|---|---|
+| **部署与内存占用** | 4–5 个 Python 容器（约 3.5–4.0 GB 内存） | **1 个单二进制 Rust / 单容器（常规 <200 MB 内存）** |
+| **协议兼容** | 多服务分散在不同端口 | **统一支持 Wyoming TCP (`:10400`) + HA 2026.12 Voice Support (`:10900`)** |
+| **语音识别 (ASR)** | 较重的 Python Faster-Whisper | **纯 CPU 流式 ONNX ASR (`sherpa-rs` / `ort`)** |
+| **语音合成 (TTS)** | 偏机械的旧版 Piper VITS | **高拟人 Kokoro-82M 神经 TTS（Apache-2.0，纯 CPU 实时）** |
+| **家庭声纹鉴权** | 默认缺失（或停更 Python 代理） | **内置本地家庭声纹识别与角色策略（Admin / Member / Child / Guest）** |
+| **智能判停** | 仅靠静音阈值易截断停顿 | **支持选配语义判停模型（`joey-zhou/openturn-zh-onnx`，规划 v0.2）** |
+| **可观测调试** | 仅文本日志 | **内嵌 Vue 3 实时波形 + 毫秒瀑布图 + 一键录声纹台（`:8090`）** |
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    subgraph Satellites["本地语音卫星设备"]
+        ESP["ESP32-S3 / Voice PE (ESPHome)"]
+        AND["Android HA 伴生端 / 墙面中控"]
+        ECHO["Linux / 本地改造智能音箱"]
+    end
+
+    HA["Home Assistant 2026.12\nAssist 管线 + Voice Support"]
+
+    subgraph Engine["wyoming-one (单二进制 Rust，<200MB 内存)"]
+        WYO["Wyoming TCP (:10400)\nSTT + TTS + 音频帧事件"]
+        VS["Voice Support HTTP (:10900)\n/info, /run, /health"]
+        POOL["有界 CPU ONNX 推理池\nClean-Room Apache-2.0 / MIT 权重"]
+        ASR["流式 ONNX ASR"]
+        TTS["Kokoro-82M 神经 TTS"]
+        SPK["家庭声纹权限门禁\nAdmin / Member / Child / Guest"]
+        TURN["语义判停扩展 (v0.2)\nopenturn-zh-onnx"]
+        HUD["内嵌 Vue 3 调试台 (:8090)\n实时波形 + 毫秒瀑布 + 声纹录入"]
+    end
+
+    ESP & AND & ECHO <--> HA
+    HA <--> WYO & VS
+    WYO & VS --> POOL
+    POOL --> ASR & TTS & SPK & TURN
+    POOL -.->|实时追踪与波形| HUD
+```
+
+完整双协议帧格式、有界 CPU ONNX 推理池隔离与 Clean-Room 权重合规约束请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+---
+
+## 规划特性
+
+- [ ] **双协议原生一体兼容**：单进程同时提供 Wyoming TCP（`:10400`）STT/TTS 服务与 Home Assistant `2026.12` Voice Support（`:10900`）`/info`、`/run`、`/health` 接口。
+- [ ] **精简 `1+1+1` 黄金内核**：聚焦 1 套快准纯 CPU ONNX ASR + 1 套 Kokoro-82M 拟人 TTS + 1 套家庭声纹鉴权，杜绝臃肿堆砌。
+- [ ] **家庭声纹角色门禁**：本地比对已录入声纹（`Admin` / `Member` / `Child` / `Guest`），自动输出说话人角色标签并拦截访客/儿童触发开锁等敏感动作。
+- [ ] **内嵌毫秒瀑布调试台（`:8090`）**：实时绘制每句话的音频波形与逐阶段耗时瀑布图（`WakeVerify -> SpeakerID -> ASR -> TTS`），支持浏览器一键录制家庭声纹。
+- [ ] **Clean-Room 许可洁净**：严格只使用 Apache-2.0 / MIT / CC0 合法权重，零 `CC-BY-NC-ND` 语料污染。
+- [ ] **语义判停扩展（v0.2）**：无缝挂接 Apache-2.0 语义判停模型 `joey-zhou/openturn-zh-onnx`，解决说话中途停顿被提前打断的痛点。
+- [ ] **一键 Docker 与 Home Assistant Add-on**：提供开箱即用的 `docker-compose.yml`（含 HA `2026.12` 联调模板）及 HA Add-on 仓库支持。
+
+---
+
+## 快速开始
+
+> 说明：当前处于仓库骨架阶段（`v0.1.0-dev`），多架构 Docker 镜像（`linux/amd64`、`linux/arm64`）与预编译二进制将随 `v0.1.0` 发布。
+
+```bash
+git clone https://github.com/joey-zhou/wyoming-one.git
+cd wyoming-one
+cargo run -- --help
+cargo run -- serve
+```
+
+本地一键拉起 Home Assistant `2026.12` 联调栈（`v0.1.0`）：
+
+```bash
+docker compose up -d
+```
+
+默认本地端口：
+- Home Assistant 联调界面：`http://localhost:8123`
+- Wyoming 协议 TCP 端口：`localhost:10400`
+- HA 2026.12 Voice Support HTTP：`http://localhost:10900`
+- 内嵌延迟瀑布图与声纹录入台：`http://127.0.0.1:8090`
+
+---
+
+## 目录结构
+
+```text
+wyoming-one/
+├── Cargo.toml              # 独立自包含 Rust 工程（2021 edition，极致体积发布配置）
+├── src/
+│   └── main.rs             # 零 unsafe Rust CLI 入口与家庭声纹角色门禁不变量
+├── web/
+│   └── package.json        # 内嵌 Vue 3 实时波形与毫秒瀑布调试台
+├── docker-compose.yml      # Home Assistant 2026.12 + wyoming-one 本地联调编排
+├── docs/
+│   └── ARCHITECTURE.md     # 双协议规范、ONNX 线程池隔离与洁净许可设计
+├── README.md
+├── README_CN.md
+└── LICENSE                 # Apache License 2.0
+```
+
+---
+
+## 路线图
+
+- **v0.1（`1+1+1` 核心闭环）**：打通 Wyoming `:10400` + HA 2026.12 Voice Support `:10900`，集成 1 套 CPU ONNX ASR + Kokoro-82M TTS + 家庭声纹鉴权，完成 HA `2026.12` + ESP32-S3 ESPHome 语音卫星实测。
+- **v0.2（瀑布调试台与语义判停）**：上线内嵌 Vue 3 实时波形毫秒瀑布台、浏览器一键录声纹，并支持选配 `joey-zhou/openturn-zh-onnx` 语义判停防截断。
+- **v0.3（HA Add-on 与树莓派深度优化）**：发布标准 Home Assistant Add-on 仓库、优化树莓派 5 / N100 `arm64`/`amd64` 镜像及多卫星声学分析视图。
+
+---
+
+## 致谢与协议
+
+- 面向 [Home Assistant](https://www.home-assistant.io/) 与 [Open Home Foundation Voice](https://github.com/OHF-Voice) 本地语音开源生态构建。
+- 本项目基于 [Apache License 2.0](LICENSE) 开源。

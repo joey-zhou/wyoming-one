@@ -1,0 +1,35 @@
+# Local agent instructions and plans (never commit)
+AGENTS.md
+PLAN.md
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Node / Web HUD
+node_modules/
+**/node_modules/
+web/dist/
+dist/
+.vite/
+*.local
+
+# Local ONNX models, voiceprints, and Home Assistant runtime state
+models/
+data/
+ha-config/
+logs/
+*.onnx
+*.bin
+*.wav
+*.pcm
+.env
+.env.*
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
