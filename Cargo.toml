@@ -11,7 +11,21 @@ keywords = ["wyoming", "home-assistant", "onnx", "kokoro", "voice"]
 categories = ["multimedia::audio", "command-line-utilities"]
 
 [dependencies]
-# Core dependencies (tokio, axum, serde, ort / sherpa-rs) are added from crates.io as milestones land.
+axum = { version = "0.8", features = ["ws", "json"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = "2"
+
+# Static single-binary linking on Linux, macOS, and Windows MSVC; shared C-ABI DLL on Windows GNU (MinGW).
+[target.'cfg(not(all(target_os = "windows", target_env = "gnu")))'.dependencies]
+sherpa-onnx = "2.0.4"
+
+[target.'cfg(all(target_os = "windows", target_env = "gnu"))'.dependencies]
+sherpa-onnx = { version = "2.0.4", default-features = false, features = ["shared"] }
 
 [profile.release]
 lto = true

@@ -1,0 +1,21 @@
+# Local dev & agent docs (never copy into image)
+AGENTS.md
+PLAN.md
+.git
+.gitignore
+
+# Build artifacts & local runtime data
+target/
+models/
+data/
+ha-config/
+logs/
+outputs/
+web/node_modules/
+web/dist/
+*.onnx
+*.bin
+*.wav
+*.pcm
+.env
+.env.*

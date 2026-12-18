@@ -21,6 +21,7 @@ models/
 data/
 ha-config/
 logs/
+outputs/
 *.onnx
 *.bin
 *.wav

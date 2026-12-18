@@ -1,5 +1,8 @@
 services:
   wyoming-one:
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: ghcr.io/joey-zhou/wyoming-one:latest
     container_name: wyoming-one
     restart: unless-stopped
@@ -11,6 +14,7 @@ services:
       WYOMING_ONE_MODELS_DIR: /app/models
       WYOMING_ONE_DATA_DIR: /app/data
       WYOMING_ONE_SPEAKER_THRESHOLD: ${WYOMING_ONE_SPEAKER_THRESHOLD:-0.62}
+      WYOMING_ONE_ONNX_THREADS: ${WYOMING_ONE_ONNX_THREADS:-2}
     volumes:
       - ./models:/app/models
       - ./data:/app/data

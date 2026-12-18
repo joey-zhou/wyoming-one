@@ -19,7 +19,7 @@
 ---
 
 > **独立社区项目声明**：`wyoming-one` 是面向 Home Assistant `2026.12` 与 Open Home Foundation `Wyoming` / `Voice Support` 协议打造的**独立开源本地语音引擎**，非 Nabu Casa 或 Open Home Foundation 官方项目。  
-> **项目状态**：当前处于仓库骨架与协议对齐阶段，Rust CPU ONNX 管线、Voice Support `:10900` 适配与内嵌 Vue 3 延迟调试台正在持续开发中，欢迎 Star / Watch 关注。
+> **项目状态**：`v0.1.0` `1+1+1` 核心闭环已完成并通过端到端实测（Wyoming `:10400`、HA `2026.12` Voice Support `:10900`、纯 CPU Clean-Room ONNX ASR + Kokoro-82M TTS + 家庭声纹权限门禁与 `:8090` 实时毫秒瀑布 HUD）；下一步将推进 Vue 3 浏览器一键录声纹与语义判停（`v0.2`）。
 
 ## 为什么需要 `wyoming-one`？
 
@@ -82,11 +82,11 @@ flowchart LR
 
 ## 规划特性
 
-- [ ] **双协议原生一体兼容**：单进程同时提供 Wyoming TCP（`:10400`）STT/TTS 服务与 Home Assistant `2026.12` Voice Support（`:10900`）`/info`、`/run`、`/health` 接口。
-- [ ] **精简 `1+1+1` 黄金内核**：聚焦 1 套快准纯 CPU ONNX ASR + 1 套 Kokoro-82M 拟人 TTS + 1 套家庭声纹鉴权，杜绝臃肿堆砌。
-- [ ] **家庭声纹角色门禁**：本地比对已录入声纹（`Admin` / `Member` / `Child` / `Guest`），自动输出说话人角色标签并拦截访客/儿童触发开锁等敏感动作。
-- [ ] **内嵌毫秒瀑布调试台（`:8090`）**：实时绘制每句话的音频波形与逐阶段耗时瀑布图（`WakeVerify -> SpeakerID -> ASR -> TTS`），支持浏览器一键录制家庭声纹。
-- [ ] **Clean-Room 许可洁净**：严格只使用 Apache-2.0 / MIT / CC0 合法权重，零 `CC-BY-NC-ND` 语料污染。
+- [x] **双协议原生一体兼容**：单进程同时提供 Wyoming TCP（`:10400`）STT/TTS 服务与 Home Assistant `2026.12` Voice Support（`:10900`）`/info`、`/run`、`/health` 接口。
+- [x] **精简 `1+1+1` 黄金内核**：聚焦 1 套快准纯 CPU ONNX ASR + 1 套 Kokoro-82M 拟人 TTS + 1 套家庭声纹鉴权，杜绝臃肿堆砌。
+- [x] **家庭声纹角色门禁**：本地比对已录入声纹（`Admin` / `Member` / `Child` / `Guest`），自动输出说话人角色标签并拦截访客/儿童触发开锁等敏感动作。
+- [x] **内嵌毫秒瀑布调试台（`:8090`）**：实时绘制每句话的音频波形与逐阶段耗时瀑布图（`WakeVerify -> SpeakerID -> ASR -> TTS`）及声纹管理接口（Vue 3 浏览器一键录声纹规划于 v0.2）。
+- [x] **Clean-Room 许可洁净**：严格只使用 Apache-2.0 / MIT / CC0 合法权重，零 `CC-BY-NC-ND` 语料污染。
 - [ ] **语义判停扩展（v0.2）**：无缝挂接 Apache-2.0 语义判停模型 `joey-zhou/openturn-zh-onnx`，解决说话中途停顿被提前打断的痛点。
 - [ ] **一键 Docker 与 Home Assistant Add-on**：提供开箱即用的 `docker-compose.yml`（含 HA `2026.12` 联调模板）及 HA Add-on 仓库支持。
 
@@ -94,19 +94,20 @@ flowchart LR
 
 ## 快速开始
 
-> 说明：当前处于仓库骨架阶段（`v0.1.0-dev`），多架构 Docker 镜像（`linux/amd64`、`linux/arm64`）与预编译二进制将随 `v0.1.0` 发布。
-
 ```bash
 git clone https://github.com/joey-zhou/wyoming-one.git
 cd wyoming-one
-cargo run -- --help
-cargo run -- serve
+cargo build --release
+./target/release/wyoming-one pull-models
+./target/release/wyoming-one doctor
+./target/release/wyoming-one enroll Dad admin /path/to/dad.wav
+./target/release/wyoming-one serve
 ```
 
-本地一键拉起 Home Assistant `2026.12` 联调栈（`v0.1.0`）：
+本地一键构建并拉起 Home Assistant `2026.12` 联调栈：
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 默认本地端口：
@@ -122,10 +123,19 @@ docker compose up -d
 ```text
 wyoming-one/
 ├── Cargo.toml              # 独立自包含 Rust 工程（2021 edition，极致体积发布配置）
+├── Dockerfile              # 多阶段 Linux 静态构建镜像（内置 jemalloc 低内存页回收）
 ├── src/
-│   └── main.rs             # 零 unsafe Rust CLI 入口与家庭声纹角色门禁不变量
+│   ├── main.rs             # 零 unsafe CLI 入口（serve / pull-models / enroll / doctor）
+│   ├── config.rs           # 环境变量配置与受限敏感词策略默认项
+│   ├── audio.rs            # PCM16/WAV 编解码、抗混叠重采样与波形峰值包络
+│   ├── speaker/            # 家庭声纹余弦匹配、角色门禁与本地 JSON 持久化
+│   ├── trace.rs            # 毫秒级阶段延迟瀑布聚合与实时广播中心
+│   ├── onnx/               # 有界 CPU ONNX 推理池与 Clean-Room 权重下载/审计
+│   ├── wyoming/            # Wyoming TCP (:10400) 帧编解码、ASR 与 Kokoro 流式 TTS
+│   ├── voice_support/      # HA 2026.12 (:10900) /info /health /run 滚动缓冲核验服务
+│   └── hud/                # 内嵌实时毫秒瀑布调试台 (:8090) 与声纹管理接口
 ├── web/
-│   └── package.json        # 内嵌 Vue 3 实时波形与毫秒瀑布调试台
+│   └── package.json        # Vue 3 调试台前端目录（v0.2 浏览器麦克风录声纹）
 ├── docker-compose.yml      # Home Assistant 2026.12 + wyoming-one 本地联调编排
 ├── docs/
 │   └── ARCHITECTURE.md     # 双协议规范、ONNX 线程池隔离与洁净许可设计
