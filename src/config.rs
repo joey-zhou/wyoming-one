@@ -30,6 +30,14 @@ pub struct Config {
     pub asr_language: String,
     /// Maximum audio duration (ms) buffered per HA 2026.12 Voice Support `/run` session.
     pub max_run_ms: u64,
+    /// Optional semantic end-of-turn extension (`joey-zhou/openturn-zh-onnx`, Apache-2.0).
+    pub semantic_turn_enabled: bool,
+    /// Completion probability threshold above which a pause ends the user's turn.
+    pub semantic_turn_threshold: f32,
+    /// Extra hold budget (ms) granted when semantic turn predicts mid-sentence hesitation.
+    pub semantic_turn_grace_ms: u64,
+    /// Hugging Face repo hosting Clean-Room Apache-2.0 semantic end-of-turn weights.
+    pub semantic_turn_repo: String,
     /// Wake-word phrases advertised by `/info` for second-opinion verification.
     pub wake_words: Vec<WakeWordSpec>,
     /// Keywords treated as restricted actions blocked for Child/Guest speakers.
@@ -62,6 +70,10 @@ impl Default for Config {
             default_tts_speed: 1.0,
             asr_language: String::new(),
             max_run_ms: 30_000,
+            semantic_turn_enabled: true,
+            semantic_turn_threshold: 0.55,
+            semantic_turn_grace_ms: 1_200,
+            semantic_turn_repo: "joey-zhou/openturn-zh-onnx".to_string(),
             wake_words: vec![
                 WakeWordSpec {
                     id: "okay_nabu".to_string(),
@@ -137,6 +149,23 @@ impl Config {
         }
         if let Some(ms) = parse_env::<u64>("WYOMING_ONE_MAX_RUN_MS") {
             cfg.max_run_ms = ms.clamp(5_000, 120_000);
+        }
+        if let Ok(v) = env::var("WYOMING_ONE_SEMANTIC_TURN") {
+            cfg.semantic_turn_enabled = !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            );
+        }
+        if let Some(t) = parse_env::<f32>("WYOMING_ONE_TURN_THRESHOLD") {
+            cfg.semantic_turn_threshold = t.clamp(0.1, 0.95);
+        }
+        if let Some(ms) = parse_env::<u64>("WYOMING_ONE_TURN_GRACE_MS") {
+            cfg.semantic_turn_grace_ms = ms.clamp(200, 4_000);
+        }
+        if let Ok(v) = env::var("WYOMING_ONE_TURN_REPO") {
+            if !v.trim().is_empty() {
+                cfg.semantic_turn_repo = v.trim().to_string();
+            }
         }
         if let Ok(v) = env::var("WYOMING_ONE_RESTRICTED_KEYWORDS") {
             let list: Vec<String> = v

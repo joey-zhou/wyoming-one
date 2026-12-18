@@ -12,6 +12,7 @@ pub struct ModelAuditItem {
     pub slot: &'static str,
     pub model_name: &'static str,
     pub license: &'static str,
+    pub optional: bool,
     pub present: bool,
     pub path: String,
     pub total_mb: f64,
@@ -262,6 +263,17 @@ pub fn resolve_vad_model(models_dir: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Inspects `models_dir/turn` for optional Clean-Room semantic turn-taking ONNX model
+/// (`joey-zhou/openturn-zh-onnx`, Apache-2.0).
+pub fn resolve_turn_model(models_dir: &Path) -> Option<PathBuf> {
+    let dir = models_dir.join("turn");
+    find_file(&dir, &["model.int8.onnx", "model.onnx"]).or_else(|| {
+        find_matching(&dir, |n| {
+            n.ends_with(".onnx") && !is_prohibited_model_name(n)
+        })
+    })
+}
+
 /// Returns true if a model filename matches a prohibited non-commercial (CC-BY-NC-ND) corpus pattern.
 pub fn is_prohibited_model_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -291,12 +303,13 @@ fn collect_prohibited(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Audits the 4 clean-room model slots under `models_dir` for `wyoming-one doctor` and `/info`.
+/// Audits clean-room model slots (4 required `1+1+1`+VAD + 1 optional semantic turn slot).
 pub fn audit_models(models_dir: &Path) -> Vec<ModelAuditItem> {
     let asr = resolve_asr_files(models_dir);
     let tts = resolve_kokoro_files(models_dir);
     let spk = resolve_speaker_model(models_dir);
     let vad = resolve_vad_model(models_dir);
+    let turn = resolve_turn_model(models_dir);
 
     vec![
         ModelAuditItem {
@@ -314,6 +327,7 @@ pub fn audit_models(models_dir: &Path) -> Vec<ModelAuditItem> {
                 Some(AsrModelFiles::Whisper { .. }) | None => "MIT",
                 _ => "Apache-2.0",
             },
+            optional: false,
             present: asr.is_some(),
             path: models_dir.join("asr").display().to_string(),
             total_mb: dir_size_mb(&models_dir.join("asr")),
@@ -322,6 +336,7 @@ pub fn audit_models(models_dir: &Path) -> Vec<ModelAuditItem> {
             slot: "tts",
             model_name: "kokoro-int8-multi-lang-v1_0",
             license: "Apache-2.0",
+            optional: false,
             present: tts.is_some(),
             path: models_dir.join("tts").display().to_string(),
             total_mb: dir_size_mb(&models_dir.join("tts")),
@@ -330,6 +345,7 @@ pub fn audit_models(models_dir: &Path) -> Vec<ModelAuditItem> {
             slot: "speaker",
             model_name: "nemo_en_titanet_small",
             license: "Apache-2.0",
+            optional: false,
             present: spk.is_some(),
             path: models_dir.join("speaker").display().to_string(),
             total_mb: dir_size_mb(&models_dir.join("speaker")),
@@ -338,11 +354,94 @@ pub fn audit_models(models_dir: &Path) -> Vec<ModelAuditItem> {
             slot: "vad",
             model_name: "silero_vad.int8",
             license: "MIT",
+            optional: false,
             present: vad.is_some(),
             path: models_dir.join("vad").display().to_string(),
             total_mb: dir_size_mb(&models_dir.join("vad")),
         },
+        ModelAuditItem {
+            slot: "turn",
+            model_name: "openturn-zh-onnx",
+            license: "Apache-2.0",
+            optional: true,
+            present: turn.is_some(),
+            path: models_dir.join("turn").display().to_string(),
+            total_mb: dir_size_mb(&models_dir.join("turn")),
+        },
     ]
+}
+
+/// Optionally downloads Clean-Room Apache-2.0 semantic end-of-turn weights from `repo` into `models/turn/`.
+pub fn pull_turn_model(models_dir: &Path, repo: &str) -> io::Result<()> {
+    let hf_base = env::var("WYOMING_ONE_HF_ENDPOINT")
+        .or_else(|_| env::var("HF_ENDPOINT"))
+        .unwrap_or_else(|_| "https://huggingface.co".to_string());
+    let hf_base = hf_base.trim_end_matches('/');
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(120))
+        .user_agent("wyoming-one/0.1.0")
+        .build();
+
+    let dir = models_dir.join("turn");
+    fs::create_dir_all(&dir)?;
+
+    let mut fetched_onnx = false;
+    for candidate in ["model.int8.onnx", "model.onnx"] {
+        let dest = dir.join(candidate);
+        if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+            println!("  [cached]  turn/{candidate} (Apache-2.0)");
+            fetched_onnx = true;
+            break;
+        }
+        let url = format!("{hf_base}/{repo}/resolve/main/{candidate}");
+        if let Ok(resp) = agent.get(&url).call() {
+            let tmp = dest.with_extension("part");
+            let mut out = File::create(&tmp)?;
+            let written = io::copy(&mut resp.into_reader(), &mut out)?;
+            out.flush()?;
+            drop(out);
+            if written > 0 {
+                fs::rename(&tmp, &dest)?;
+                println!(
+                    "  [saved]   turn/{candidate} ({:.1} MB, Apache-2.0)",
+                    written as f64 / 1_048_576.0
+                );
+                fetched_onnx = true;
+                break;
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    if !fetched_onnx {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "could not download model.int8.onnx or model.onnx from {hf_base}/{repo}; verify repo visibility or place ONNX weights manually in {}",
+                dir.display()
+            ),
+        ));
+    }
+
+    for extra in ["vocab.txt", "tokens.txt", "config.json"] {
+        let dest = dir.join(extra);
+        if dest.is_file() {
+            continue;
+        }
+        let url = format!("{hf_base}/{repo}/resolve/main/{extra}");
+        if let Ok(resp) = agent.get(&url).call() {
+            let tmp = dest.with_extension("part");
+            if let Ok(mut out) = File::create(&tmp) {
+                if io::copy(&mut resp.into_reader(), &mut out).unwrap_or(0) > 0 {
+                    let _ = fs::rename(&tmp, &dest);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Downloads all missing Clean-Room ONNX artifacts into `models_dir` atomically.

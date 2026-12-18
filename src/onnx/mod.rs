@@ -260,15 +260,17 @@ impl OnnxPool {
         .map_err(|e| format!("TTS worker panicked: {e}"))?
     }
 
-    /// Creates a per-stream Silero VAD detector if `silero_vad.int8.onnx` is present on disk.
-    pub fn create_silero_vad(&self, min_silence_secs: f32) -> Option<VoiceActivityDetector> {
+    /// Creates a per-stream Silero VAD frame detector if `silero_vad.int8.onnx` is present on disk.
+    /// Keeps internal hangover short so [`VoiceSupportMachine`] owns exact `silence_seconds` and
+    /// `SemanticTurn` hold timing without double-counting silence.
+    pub fn create_silero_vad(&self, _min_silence_secs: f32) -> Option<VoiceActivityDetector> {
         let model_path = resolve_vad_model(&self.config.models_dir)?;
         let cfg = VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model: Some(path_to_string(&model_path)),
                 threshold: 0.45,
-                min_silence_duration: min_silence_secs.clamp(0.15, 5.0),
-                min_speech_duration: 0.12,
+                min_silence_duration: 0.08,
+                min_speech_duration: 0.06,
                 window_size: 512,
                 max_speech_duration: (self.config.max_run_ms as f32 / 1000.0).max(5.0),
             },

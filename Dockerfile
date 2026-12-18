@@ -1,16 +1,25 @@
 # syntax=docker/dockerfile:1
 
+FROM node:22-slim AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci 2>/dev/null || npm install
+COPY web ./
+RUN npm run build
+
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 
 # Build dependencies first for layer caching.
 COPY Cargo.toml ./
-RUN mkdir -p src && \
+RUN mkdir -p src web/dist && \
     printf 'fn main() {}\n' > src/main.rs && \
+    printf '<html></html>\n' > web/dist/index.html && \
     cargo build --release && \
     rm -rf src
 
 COPY src ./src
+COPY --from=web-builder /web/dist ./web/dist
 RUN touch src/main.rs src/lib.rs && \
     cargo build --release
 
@@ -30,6 +39,7 @@ ENV WYOMING_ONE_HOST=0.0.0.0 \
     WYOMING_ONE_MODELS_DIR=/app/models \
     WYOMING_ONE_DATA_DIR=/app/data \
     WYOMING_ONE_SPEAKER_THRESHOLD=0.62 \
+    WYOMING_ONE_SEMANTIC_TURN=true \
     LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
     MALLOC_CONF="background_thread:true,dirty_decay_ms:500,muzzy_decay_ms:500,narenas:2"
 

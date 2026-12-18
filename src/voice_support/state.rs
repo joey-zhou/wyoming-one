@@ -8,6 +8,7 @@ use crate::audio::{
     ms_to_pcm16_16k_bytes, pcm16_16k_bytes_to_ms, pcm16_le_bytes_to_f32, rms_energy,
 };
 use crate::config::WakeWordSpec;
+use crate::turn::TurnPrediction;
 
 /// 32ms window at 16 kHz = 512 samples (matches Silero VAD native window size).
 pub const VAD_WINDOW_SAMPLES: usize = 512;
@@ -274,10 +275,20 @@ pub struct VoiceSupportMachine {
     pub silence_ms: Option<u64>,
     pub max_run_ms: u64,
     pub vad_cursor_bytes: usize,
+    pub command_start_bytes: usize,
     pub speech_started: bool,
     pub speech_frames: u32,
     pub silence_accum_ms: u64,
+    pub turn_checked_this_pause: bool,
+    pub turn_hold_grace_ms: u64,
     pub noise_floor_rms: f32,
+}
+
+/// Output of one endpointing step including any semantic turn predictions executed on pause boundaries.
+#[derive(Debug, Default)]
+pub struct EndpointStepOutput {
+    pub events: Vec<OutboundEvent>,
+    pub turn_predictions: Vec<TurnPrediction>,
 }
 
 impl VoiceSupportMachine {
@@ -309,9 +320,12 @@ impl VoiceSupportMachine {
             silence_ms,
             max_run_ms,
             vad_cursor_bytes: ms_to_pcm16_16k_bytes(start.wake_word_audio_ms),
+            command_start_bytes: ms_to_pcm16_16k_bytes(start.wake_word_audio_ms),
             speech_started: false,
             speech_frames: 0,
             silence_accum_ms: 0,
+            turn_checked_this_pause: false,
+            turn_hold_grace_ms: 0,
             noise_floor_rms: 0.008,
         }
     }
@@ -413,22 +427,41 @@ impl VoiceSupportMachine {
     pub fn step_endpointing<F>(
         &mut self,
         buf: &RollingAudioBuffer,
-        mut speech_classifier: F,
+        speech_classifier: F,
     ) -> Vec<OutboundEvent>
     where
         F: FnMut(&[f32], f32) -> bool,
     {
+        self.step_endpointing_with_turn(buf, 0, speech_classifier, |_| None)
+            .events
+    }
+
+    /// Endpointing step with optional semantic end-of-turn gating.
+    /// When VAD trailing silence hits `silence_seconds`, `turn_checker` evaluates whether the speaker
+    /// paused mid-sentence; if incomplete, `stt-vad-end` is held up to `turn_grace_ms` so continued
+    /// speech is captured seamlessly instead of truncated.
+    pub fn step_endpointing_with_turn<F, T>(
+        &mut self,
+        buf: &RollingAudioBuffer,
+        turn_grace_ms: u64,
+        mut speech_classifier: F,
+        mut turn_checker: T,
+    ) -> EndpointStepOutput
+    where
+        F: FnMut(&[f32], f32) -> bool,
+        T: FnMut(&[f32]) -> Option<TurnPrediction>,
+    {
+        let mut out = EndpointStepOutput::default();
         if self.phase != RunPhase::Endpointing {
-            return Vec::new();
+            return out;
         }
         let Some(silence_limit_ms) = self.silence_ms else {
             if buf.is_closed() || buf.hit_cap() {
                 self.phase = RunPhase::Finished;
             }
-            return Vec::new();
+            return out;
         };
 
-        let mut events = Vec::new();
         let window_bytes = VAD_WINDOW_SAMPLES * 2;
         let available = buf.all_bytes().len();
 
@@ -442,29 +475,50 @@ impl VoiceSupportMachine {
 
             if is_speech {
                 self.silence_accum_ms = 0;
+                self.turn_checked_this_pause = false;
+                self.turn_hold_grace_ms = 0;
                 self.speech_frames = self.speech_frames.saturating_add(1);
                 // Require 3 consecutive voiced windows (96ms) to suppress single-click transients.
                 if !self.speech_started && self.speech_frames >= 3 {
                     self.speech_started = true;
                     let start_ts = current_ms.saturating_sub(VAD_WINDOW_MS * 3);
-                    events.push(OutboundEvent::SttVadStart {
+                    self.command_start_bytes = ms_to_pcm16_16k_bytes(start_ts);
+                    out.events.push(OutboundEvent::SttVadStart {
                         timestamp: start_ts,
                     });
                 }
+            } else if !self.speech_started {
+                let frame_rms = rms_energy(&samples);
+                self.noise_floor_rms = self.noise_floor_rms * 0.9 + frame_rms * 0.1;
+                self.speech_frames = 0;
             } else {
-                if !self.speech_started {
-                    let frame_rms = rms_energy(&samples);
-                    self.noise_floor_rms = self.noise_floor_rms * 0.9 + frame_rms * 0.1;
-                    self.speech_frames = 0;
-                } else {
-                    self.silence_accum_ms = self.silence_accum_ms.saturating_add(VAD_WINDOW_MS);
-                    if self.silence_accum_ms >= silence_limit_ms {
-                        self.phase = RunPhase::Finished;
-                        events.push(OutboundEvent::SttVadEnd {
-                            timestamp: current_ms,
-                        });
-                        return events;
+                self.silence_accum_ms = self.silence_accum_ms.saturating_add(VAD_WINDOW_MS);
+                if self.silence_accum_ms >= silence_limit_ms && !self.turn_checked_this_pause {
+                    self.turn_checked_this_pause = true;
+                    let cmd_pcm = buf.slice_bytes(self.command_start_bytes, self.vad_cursor_bytes);
+                    let cmd_samples = pcm16_le_bytes_to_f32(cmd_pcm);
+                    if let Some(pred) = turn_checker(&cmd_samples) {
+                        let hold = !pred.is_complete && turn_grace_ms > 0;
+                        out.turn_predictions.push(pred);
+                        if hold {
+                            self.turn_hold_grace_ms = turn_grace_ms;
+                            continue;
+                        }
                     }
+                    self.phase = RunPhase::Finished;
+                    out.events.push(OutboundEvent::SttVadEnd {
+                        timestamp: current_ms,
+                    });
+                    return out;
+                }
+
+                let effective_limit = silence_limit_ms.saturating_add(self.turn_hold_grace_ms);
+                if self.turn_checked_this_pause && self.silence_accum_ms >= effective_limit {
+                    self.phase = RunPhase::Finished;
+                    out.events.push(OutboundEvent::SttVadEnd {
+                        timestamp: current_ms,
+                    });
+                    return out;
                 }
             }
         }
@@ -473,17 +527,19 @@ impl VoiceSupportMachine {
         if buf.hit_cap() || buf.is_closed() {
             let end_ms = buf.buffered_ms().min(self.max_run_ms);
             if self.speech_started {
-                events.push(OutboundEvent::SttVadEnd { timestamp: end_ms });
+                out.events
+                    .push(OutboundEvent::SttVadEnd { timestamp: end_ms });
             } else if buf.hit_cap() {
-                events.push(OutboundEvent::SttVadStart {
+                out.events.push(OutboundEvent::SttVadStart {
                     timestamp: self.wake_word_audio_ms.min(end_ms),
                 });
-                events.push(OutboundEvent::SttVadEnd { timestamp: end_ms });
+                out.events
+                    .push(OutboundEvent::SttVadEnd { timestamp: end_ms });
             }
             self.phase = RunPhase::Finished;
         }
 
-        events
+        out
     }
 }
 
@@ -608,5 +664,58 @@ mod tests {
             .expect("reject silent wake");
         assert!(matches!(rej, OutboundEvent::WakeWordRejected { .. }));
         assert_eq!(false_machine.phase, RunPhase::Finished);
+    }
+
+    #[test]
+    fn semantic_turn_holds_mid_sentence_hesitation_pause_until_utterance_completes() {
+        use crate::turn::TurnBackend;
+
+        let start = RunStart {
+            satellite_id: Some("assist_satellite.living_room".to_string()),
+            wake_word_phrase: None,
+            wake_word_audio_ms: 0,
+            silence_seconds: Some(0.35),
+        };
+        let mut machine = VoiceSupportMachine::new(&start, &[], 30_000);
+        let mut buf = RollingAudioBuffer::new(30_000);
+
+        // Part 1 ("把那个…") + 450ms hesitation pause + Part 2 ("客厅灯关一下") + 450ms final pause.
+        buf.push(&tone_pcm(300, 0.30));
+        buf.push(&silence_pcm(450));
+        buf.push(&tone_pcm(600, 0.30));
+        buf.push(&silence_pcm(450));
+
+        let mut call_idx = 0usize;
+        let out = machine.step_endpointing_with_turn(&buf, 900, adaptive_rms_is_speech, |_| {
+            call_idx += 1;
+            let is_complete = call_idx >= 2;
+            Some(TurnPrediction {
+                complete_prob: if is_complete { 0.91 } else { 0.24 },
+                threshold: 0.55,
+                is_complete,
+                backend: TurnBackend::OnnxAudio,
+                latency_ms: 4,
+            })
+        });
+
+        // Must have queried semantic turn twice (HOLD on first pause, END on final pause)
+        // and emitted `stt-vad-end` AFTER Part 2 (> 1400ms), not after Part 1 (~650ms).
+        assert_eq!(out.turn_predictions.len(), 2);
+        assert!(!out.turn_predictions[0].is_complete);
+        assert!(out.turn_predictions[1].is_complete);
+        assert_eq!(out.events.len(), 2);
+        match (&out.events[0], &out.events[1]) {
+            (
+                OutboundEvent::SttVadStart { timestamp: s },
+                OutboundEvent::SttVadEnd { timestamp: e },
+            ) => {
+                assert!(*s <= 128);
+                assert!(
+                    *e >= 1400,
+                    "expected end after Part 2 (>=1400ms), got {e}ms"
+                );
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
     }
 }

@@ -19,6 +19,7 @@ use crate::audio::{pcm16_le_bytes_to_f32, waveform_peaks};
 use crate::config::{Config, WakeWordSpec, VERSION};
 use crate::onnx::OnnxPool;
 use crate::trace::{StageStatus, TraceBuilder, TraceHub};
+use crate::turn::SemanticTurnDetector;
 use crate::voice_support::state::{
     adaptive_rms_is_speech, InboundMessage, OutboundEvent, RollingAudioBuffer, RunPhase,
     SatelliteArbiter, VoiceSupportMachine,
@@ -29,6 +30,7 @@ pub const VOICE_SUPPORT_API_VERSION: u32 = 1;
 pub struct VoiceSupportState {
     pub config: Config,
     pub onnx: Arc<OnnxPool>,
+    pub turn: Arc<SemanticTurnDetector>,
     pub traces: Arc<TraceHub>,
     pub arbiter: Arc<SatelliteArbiter>,
 }
@@ -159,7 +161,7 @@ async fn handle_run_socket(socket: WebSocket, state: Arc<VoiceSupportState>) {
         reader_notify.notify_one();
     });
 
-    // Analyzer task consumes the rolling buffer, runs wake verification + Silero/RMS VAD, and records traces.
+    // Analyzer task consumes the rolling buffer, runs wake verification + VAD + optional SemanticTurn.
     let mut trace = TraceBuilder::start("voice_support", run_start.satellite_id.clone());
     let mut machine = VoiceSupportMachine::new(
         &run_start,
@@ -219,15 +221,49 @@ async fn handle_run_socket(socket: WebSocket, state: Arc<VoiceSupportState>) {
             if endpoint_stage_start.is_none() {
                 endpoint_stage_start = Some((trace.elapsed_ms(), Instant::now()));
             }
-            let vad_events = machine.step_endpointing(&guard, |frame, noise_floor| {
-                if let Some(vad) = &silero_vad {
-                    vad.accept_waveform(frame);
-                    vad.detected()
-                } else {
-                    adaptive_rms_is_speech(frame, noise_floor)
-                }
-            });
-            for evt in vad_events {
+            let turn_enabled = state.turn.is_enabled();
+            let grace_ms = if turn_enabled {
+                state.turn.grace_ms()
+            } else {
+                0
+            };
+            let turn_detector = Arc::clone(&state.turn);
+            let step_start_ms = trace.elapsed_ms();
+            let step_out = machine.step_endpointing_with_turn(
+                &guard,
+                grace_ms,
+                |frame, noise_floor| {
+                    if let Some(vad) = &silero_vad {
+                        vad.accept_waveform(frame);
+                        vad.detected()
+                    } else {
+                        adaptive_rms_is_speech(frame, noise_floor)
+                    }
+                },
+                |cmd_samples| {
+                    if !turn_enabled {
+                        return None;
+                    }
+                    Some(turn_detector.predict(cmd_samples, None))
+                },
+            );
+
+            for pred in step_out.turn_predictions {
+                let action = if pred.is_complete { "END" } else { "HOLD" };
+                trace.push_stage(
+                    "SemanticTurn",
+                    step_start_ms,
+                    pred.latency_ms,
+                    StageStatus::Ok,
+                    Some(format!(
+                        "{} p={:.2} ({})",
+                        action,
+                        pred.complete_prob,
+                        pred.backend.as_str()
+                    )),
+                );
+            }
+            for evt in step_out.events {
                 let _ = out_tx.send(evt);
             }
             if machine.phase == RunPhase::Finished {
@@ -279,8 +315,15 @@ mod tests {
     #[tokio::test]
     async fn voice_support_http_serves_health_and_info_contract() {
         let cfg = Config::default();
+        let turn = Arc::new(SemanticTurnDetector::new(
+            cfg.semantic_turn_enabled,
+            cfg.semantic_turn_threshold,
+            cfg.semantic_turn_grace_ms,
+            cfg.models_dir.clone(),
+        ));
         let state = Arc::new(VoiceSupportState {
             onnx: OnnxPool::new(cfg.clone()),
+            turn,
             traces: Arc::new(TraceHub::default()),
             arbiter: Arc::new(SatelliteArbiter::default()),
             config: cfg,

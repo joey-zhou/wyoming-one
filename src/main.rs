@@ -14,10 +14,13 @@ use tracing_subscriber::EnvFilter;
 use wyoming_one::audio::read_wav_16k_mono;
 use wyoming_one::config::{Config, VERSION};
 use wyoming_one::hud::{self, HudState};
-use wyoming_one::onnx::models::{audit_models, pull_clean_room_models, scan_prohibited_models};
+use wyoming_one::onnx::models::{
+    audit_models, pull_clean_room_models, pull_turn_model, scan_prohibited_models,
+};
 use wyoming_one::onnx::OnnxPool;
 use wyoming_one::speaker::{SpeakerRole, SpeakerStore};
 use wyoming_one::trace::{current_process_rss_mb, TraceHub};
+use wyoming_one::turn::SemanticTurnDetector;
 use wyoming_one::voice_support::state::SatelliteArbiter;
 use wyoming_one::voice_support::{self, VoiceSupportState};
 use wyoming_one::wyoming::{self, WyomingState};
@@ -37,7 +40,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("serve") => run_serve(config),
-        Some("pull-models") => run_pull_models(&config),
+        Some("pull-models") => run_pull_models(&config, &args[1..]),
         Some("enroll") => run_enroll(&config, &args[1..]),
         Some("doctor") => run_doctor(&config),
         Some(other) => {
@@ -79,6 +82,13 @@ fn run_serve(config: Config) -> ExitCode {
         let onnx = OnnxPool::new(config.clone());
         onnx.spawn_idle_reaper();
 
+        let turn = Arc::new(SemanticTurnDetector::new(
+            config.semantic_turn_enabled,
+            config.semantic_turn_threshold,
+            config.semantic_turn_grace_ms,
+            config.models_dir.clone(),
+        ));
+
         let wyoming_addr = format!("{}:{}", config.bind_host, config.wyoming_port);
         let vs_addr = format!("{}:{}", config.bind_host, config.voice_support_port);
         let hud_addr = format!("{}:{}", config.bind_host, config.hud_port);
@@ -106,11 +116,14 @@ fn run_serve(config: Config) -> ExitCode {
         };
 
         let models = audit_models(&config.models_dir);
-        let ready_count = models.iter().filter(|m| m.present).count();
+        let req_ready = models.iter().filter(|m| !m.optional && m.present).count();
+        let req_total = models.iter().filter(|m| !m.optional).count();
         info!(
             version = VERSION,
-            models_ready = ready_count,
-            models_total = models.len(),
+            models_ready = req_ready,
+            models_total = req_total,
+            semantic_turn = turn.is_enabled(),
+            semantic_turn_onnx = turn.has_onnx_model(),
             speakers = speakers.list().len(),
             keep_warm = config.keep_warm,
             "wyoming-one starting (Wyoming :{}, HA Voice Support :{}, HUD :{})",
@@ -128,12 +141,14 @@ fn run_serve(config: Config) -> ExitCode {
         let vs_state = Arc::new(VoiceSupportState {
             config: config.clone(),
             onnx: Arc::clone(&onnx),
+            turn: Arc::clone(&turn),
             traces: Arc::clone(&traces),
             arbiter: Arc::new(SatelliteArbiter::default()),
         });
         let hud_state = Arc::new(HudState {
             config,
             onnx,
+            turn,
             speakers,
             traces,
         });
@@ -167,21 +182,27 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn run_pull_models(config: &Config) -> ExitCode {
+fn run_pull_models(config: &Config, args: &[String]) -> ExitCode {
+    let with_turn = args.iter().any(|a| a == "--with-turn");
     println!(
         "Pulling Clean-Room (Apache-2.0 / MIT) ONNX models into {} ...",
         config.models_dir.display()
     );
-    match pull_clean_room_models(&config.models_dir) {
-        Ok(()) => {
-            println!("All Clean-Room models are ready.");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: failed to download models: {err}");
-            ExitCode::FAILURE
+    if let Err(err) = pull_clean_room_models(&config.models_dir) {
+        eprintln!("error: failed to download models: {err}");
+        return ExitCode::FAILURE;
+    }
+    if with_turn {
+        println!(
+            "Pulling optional semantic end-of-turn model ({}) ...",
+            config.semantic_turn_repo
+        );
+        if let Err(err) = pull_turn_model(&config.models_dir, &config.semantic_turn_repo) {
+            eprintln!("warning: optional semantic turn download skipped: {err}");
         }
     }
+    println!("All Clean-Room models are ready.");
+    ExitCode::SUCCESS
 }
 
 fn run_enroll(config: &Config, args: &[String]) -> ExitCode {
@@ -293,6 +314,16 @@ fn run_doctor(config: &Config) -> ExitCode {
         "  Ports             : Wyoming :{} | Voice Support :{} | HUD :{}",
         config.wyoming_port, config.voice_support_port, config.hud_port
     );
+    println!(
+        "  SemanticTurn      : {} (threshold={:.2}, grace={}ms)",
+        if config.semantic_turn_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        config.semantic_turn_threshold,
+        config.semantic_turn_grace_ms
+    );
     if let Some(rss) = current_process_rss_mb() {
         println!("  Current RSS       : {rss:.1} MB");
     }
@@ -300,10 +331,14 @@ fn run_doctor(config: &Config) -> ExitCode {
     let mut ok = true;
     println!("\nClean-Room ONNX Models (Apache-2.0 / MIT only):");
     for item in audit_models(&config.models_dir) {
-        let status = if item.present { "OK" } else { "MISSING" };
-        if !item.present {
+        let status = if item.present {
+            "OK"
+        } else if item.optional {
+            "OPT"
+        } else {
             ok = false;
-        }
+            "MISSING"
+        };
         println!(
             "  [{status:7}] {:8} {:32} ({:10}) {:.1} MB",
             item.slot, item.model_name, item.license, item.total_mb
@@ -335,7 +370,6 @@ fn run_doctor(config: &Config) -> ExitCode {
         }
     }
 
-    // Optional Home Assistant reachability probe (127.0.0.1:8123 or WYOMING_ONE_HA_ADDR).
     let ha_addr = env::var("WYOMING_ONE_HA_ADDR").unwrap_or_else(|_| "127.0.0.1:8123".to_string());
     if let Ok(sock) = ha_addr.parse::<SocketAddr>() {
         let reachable =
@@ -369,7 +403,7 @@ fn print_help(config: &Config) {
         "  serve       Start Wyoming (:{}), HA Voice Support (:{}) & HUD (:{})",
         config.wyoming_port, config.voice_support_port, config.hud_port
     );
-    println!("  pull-models Download Clean-Room (Apache-2.0 / MIT) ASR, Kokoro TTS, Speaker & VAD models");
+    println!("  pull-models Download Clean-Room (Apache-2.0 / MIT) models (--with-turn for openturn-zh-onnx)");
     println!("  enroll      Enroll, list, or revoke local household voiceprint profiles");
     println!(
         "  doctor      Audit Clean-Room ONNX weights, voiceprint store & Home Assistant endpoint"

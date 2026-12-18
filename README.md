@@ -19,7 +19,7 @@
 ---
 
 > **Community Project Notice**: `wyoming-one` is an **independent open-source voice engine** built to interoperate with Home Assistant `2026.12` and Open Home Foundation `Wyoming` / `Voice Support` protocols (not affiliated with or endorsed by Nabu Casa or the Open Home Foundation).  
-> **Project Status**: `v0.1.0` core `1+1+1` engine is implemented and verified (Wyoming `:10400`, HA `2026.12` Voice Support `:10900`, pure-CPU Clean-Room ONNX ASR + Kokoro-82M TTS + household voiceprint gate, and live `:8090` latency waterfall HUD). Vue 3 browser mic enrollment and semantic turn-taking (`v0.2`) are up next.
+> **Project Status**: `v0.2.0-dev` — Core `1+1+1` engine (`:10400` Wyoming, `:10900` HA `2026.12` Voice Support, pure-CPU Clean-Room ONNX ASR + Kokoro-82M TTS + household voiceprint gate), **embedded Vue 3 real-time waveform & browser mic enrollment HUD (`:8090`)**, and optional **Clean-Room semantic end-of-turn (`joey-zhou/openturn-zh-onnx`)** are implemented and end-to-end verified. Home Assistant Add-on packaging (`v0.3`) is next.
 
 ## Why `wyoming-one`?
 
@@ -85,9 +85,9 @@ For wire protocol specs, bounded CPU ONNX thread-pool design, clean-room model l
 - [x] **Unified Protocol Core**: Native Wyoming TCP (`:10400`) STT/TTS framing plus Home Assistant `2026.12` Voice Support (`:10900`) `/info`, `/run`, and `/health` endpoints.
 - [x] **Focused Minimal Core (`1 + 1 + 1`)**: 1 fast pure-CPU ONNX ASR backend + 1 studio-grade Kokoro-82M TTS engine + 1 local household voiceprint verifier—lean, predictable, zero bloat.
 - [x] **Household Speaker Policy Gate**: Matches incoming speech against locally enrolled voiceprints (`Admin`, `Member`, `Child`, `Guest`) and exposes speaker tags/policy verdicts to block restricted commands from guests or children.
-- [x] **Embedded Millisecond Latency Waterfall HUD (`:8090`)**: Visualizes every utterance in real time—audio waveform plus exact per-stage breakdown (`WakeVerify -> SpeakerID -> ASR -> TTS`) and local speaker management (Vue 3 browser mic enrollment coming in v0.2).
+- [x] **Embedded Millisecond Latency Waterfall HUD (`:8090`)**: Embedded Vue 3 console (`rust-embed`) visualizing real-time SVG waveforms, exact per-stage breakdown (`WakeVerify -> SemanticTurn -> Endpoint -> SpeakerID -> ASR -> TTS`), red-badge rejection tags, and 1-click browser microphone voiceprint enrollment & live verification.
 - [x] **Clean-Room Open Licensing**: Strictly uses Apache-2.0 / MIT / CC0 audio models with zero non-commercial (`CC-BY-NC-ND`) training weights.
-- [ ] **Semantic Turn-Taking Extension (v0.2)**: Optional plug-in for Apache-2.0 `joey-zhou/openturn-zh-onnx` to prevent premature cutoffs when speakers pause mid-sentence.
+- [x] **Semantic Turn-Taking Extension**: Pure-Rust `tract-onnx` plug-in for Apache-2.0 `joey-zhou/openturn-zh-onnx` (with bounded grace hold) to prevent premature cutoffs when speakers pause mid-sentence.
 - [ ] **1-Click Docker & Home Assistant Add-on**: Drop-in `docker-compose.yml` for local testing with Home Assistant `2026.12` plus official Add-on repository support.
 
 ---
@@ -131,11 +131,11 @@ wyoming-one/
 │   ├── speaker/            # Household voiceprint cosine matcher, role gate & JSON store
 │   ├── trace.rs            # Millisecond waterfall stage aggregator & broadcast hub
 │   ├── onnx/               # Bounded CPU ONNX pool & Clean-Room Apache-2.0/MIT model loader
+│   ├── turn/               # Optional Clean-Room semantic end-of-turn (`openturn-zh-onnx`)
 │   ├── wyoming/            # Wyoming TCP (:10400) JSONL+PCM framing, ASR & Kokoro TTS
 │   ├── voice_support/      # HA 2026.12 (:10900) /info, /health & /run WebSocket engine
-│   └── hud/                # Embedded live latency waterfall HUD (:8090) & speaker API
-├── web/
-│   └── package.json        # Vue 3 HUD frontend workspace (v0.2 browser mic enrollment)
+│   └── hud/                # Embedded Vue 3 latency waterfall HUD (:8090) via rust-embed
+├── web/                    # Vue 3 + TypeScript real-time waveform, waterfall & mic enrollment HUD
 ├── docker-compose.yml      # Local Home Assistant 2026.12 + wyoming-one dev stack
 ├── docs/
 │   └── ARCHITECTURE.md     # Wyoming / Voice Support protocol, ONNX pool & clean-room spec
