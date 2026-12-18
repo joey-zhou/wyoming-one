@@ -40,7 +40,7 @@ const filteredTraces = computed(() =>
 
 async function refreshMeta() {
   try {
-    const [stRes, spkRes] = await Promise.all([fetch('/api/status'), fetch('/api/speakers')]);
+    const [stRes, spkRes] = await Promise.all([fetch('./api/status'), fetch('./api/speakers')]);
     if (stRes.ok) status.value = await stRes.json();
     if (spkRes.ok) speakers.value = await spkRes.json();
   } catch {
@@ -49,8 +49,10 @@ async function refreshMeta() {
 }
 
 function connectWs() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${proto}//${location.host}/ws/traces`);
+  // Resolve relative to current page URL so both standalone :8090 and Home Assistant Ingress subpaths work.
+  const wsUrl = new URL('./ws/traces', window.location.href);
+  wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(wsUrl.toString());
   ws.onopen = () => {
     wsConnected.value = true;
   };
@@ -159,7 +161,7 @@ async function finishMicVerify() {
   busyMode.value = 'uploading';
   try {
     const wav = await handle.stop();
-    const res = await fetch('/api/speakers/verify', {
+    const res = await fetch('./api/speakers/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'audio/wav' },
       body: wav,
@@ -205,7 +207,7 @@ async function onFileSelected(event: Event) {
 }
 
 async function uploadEnrollWav(name: string, role: string, wav: Blob) {
-  const url = `/api/speakers/enroll?name=${encodeURIComponent(name)}&role=${encodeURIComponent(role)}`;
+  const url = `./api/speakers/enroll?name=${encodeURIComponent(name)}&role=${encodeURIComponent(role)}`;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'audio/wav' },
@@ -224,7 +226,7 @@ async function uploadEnrollWav(name: string, role: string, wav: Blob) {
 }
 
 async function revokeSpeaker(id: string, name: string) {
-  const res = await fetch(`/api/speakers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  const res = await fetch(`./api/speakers/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (res.ok) {
     setFeedback(`Revoked local voiceprint "${name}".`, 'neutral');
     await refreshMeta();

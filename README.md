@@ -16,19 +16,23 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue" />
 </p>
 
+<p align="center">
+  <img alt="wyoming-one vs 5-container Python Wyoming stack demo" src="docs/assets/demo.gif" width="100%" />
+</p>
+
 ---
 
 > **Community Project Notice**: `wyoming-one` is an **independent open-source voice engine** built to interoperate with Home Assistant `2026.12` and Open Home Foundation `Wyoming` / `Voice Support` protocols (not affiliated with or endorsed by Nabu Casa or the Open Home Foundation).  
-> **Project Status**: `v0.2.0-dev` — Core `1+1+1` engine (`:10400` Wyoming, `:10900` HA `2026.12` Voice Support, pure-CPU Clean-Room ONNX ASR + Kokoro-82M TTS + household voiceprint gate), **embedded Vue 3 real-time waveform & browser mic enrollment HUD (`:8090`)**, and optional **Clean-Room semantic end-of-turn (`joey-zhou/openturn-zh-onnx`)** are implemented and end-to-end verified. Home Assistant Add-on packaging (`v0.3`) is next.
+> **Release `v0.1.0`**: End-to-end verified on Linux Docker (`amd64` / `arm64`) with Home Assistant `2026.12` — **29 MB steady-state RSS** (15.8 MB idle), dual protocol (`:10400` Wyoming + `:10900` Voice Support), pure-CPU Clean-Room ONNX ASR + Kokoro-82M TTS + household voiceprint gate, embedded Vue 3 waveform/waterfall HUD (`:8090` with HA Ingress), optional Clean-Room semantic turn-taking (`joey-zhou/openturn-zh-onnx`), and 1-click Home Assistant Add-on packaging.
 
 ## Why `wyoming-one`?
 
 Home Assistant **2026.12** introduced Next-Generation Voice (server-side wake verification via `Voice Support` on port `10900` + one-breath commands), and local satellites (ESP32-S3 / Voice PE / repurposed Echo Dots / Android tablets) are booming. Yet running a full local voice stack still suffers from four major headaches:
 
 1. **5-Container Python Memory Tax**: Stitching together `wyoming-faster-whisper`, `wyoming-piper`, `wyoming-openwakeword`, speaker-match proxies, and `app-voice-support` routinely consumes **3–4 GB RAM** on Raspberry Pi, N100 mini-PCs, and home NAS boxes.
-2. **Dated Robotic TTS**: Default local Piper voices sound noticeably robotic compared to modern Apache-2.0 neural TTS such as **Kokoro-82M** (which runs cleanly on CPU at sub-200ms latency).
+2. **Dated Robotic TTS**: Default local Piper voices sound noticeably robotic compared to modern Apache-2.0 neural TTS such as **Kokoro-82M** (which runs cleanly on CPU at real-time speed).
 3. **Zero Household Speaker Identity**: Stock local voice pipelines cannot tell *who* is speaking—making it impossible to allow parents to unlock doors or query personal calendars while blocking guests or young children from restricted actions.
-4. **Blind Latency & Mid-Pause Cutoffs**: When a local voice command takes 3–5 seconds or gets cut off mid-hesitation (*"Hey Nabu, turn off the... uh... kitchen light"*), there is no real-time audio waveform & millisecond stage flamegraph to pinpoint the bottleneck.
+4. **Blind Latency & Mid-Pause Cutoffs**: When a local voice command takes 3–5 seconds or gets cut off mid-hesitation (*"Hey Nabu, turn off the... uh... kitchen light"*), there is no real-time audio waveform & millisecond stage waterfall to pinpoint the bottleneck.
 
 `wyoming-one` collapses the entire local voice pipeline into **one `<200MB` RAM Rust binary / single Docker container** speaking both **Wyoming (`:10400`)** and **Home Assistant 2026.12 Voice Support (`:10900`)**, powered strictly by **clean-room Apache-2.0 / MIT CPU ONNX models** with an **embedded Vue 3 live latency waterfall debugger**.
 
@@ -36,13 +40,13 @@ Home Assistant **2026.12** introduced Next-Generation Voice (server-side wake ve
 
 | Dimension | 5-Container Python Wyoming Stack | `wyoming-one` |
 |---|---|---|
-| **Deployment & RAM** | 4–5 Python containers (~3.5–4.0 GB RAM) | **1 single Rust binary / 1 Docker container (<200 MB typical RAM)** |
+| **Deployment & RAM** | 4–5 Python containers (~3.5–4.0 GB RAM) | **1 single Rust binary / 1 Docker container (29–60 MB measured, <200 MB cap)** |
 | **Protocols Supported** | Split services across multiple ports | **Unified Wyoming TCP (`:10400`) + HA 2026.12 Voice Support (`:10900`)** |
-| **Speech-to-Text (ASR)** | Heavy Python Faster-Whisper | **Pure-CPU ONNX streaming ASR (`sherpa-rs` / `ort`)** |
-| **Text-to-Speech (TTS)** | Legacy robotic Piper VITS | **Studio-grade Kokoro-82M neural TTS (Apache-2.0, CPU real-time)** |
-| **Speaker Recognition** | None (or unmaintained Python proxy) | **Built-in household voiceprint ID & role policy (Admin / Member / Child / Guest)** |
-| **End-of-Turn Detection** | Raw energy/VAD cutoff on hesitation | **Optional semantic end-of-turn (`joey-zhou/openturn-zh-onnx`, planned v0.2)** |
-| **Debugging & Tuning** | Text trace logs only | **Embedded Vue 3 Live Waveform & Millisecond Latency Waterfall HUD (`:8090`)** |
+| **Speech-to-Text (ASR)** | Heavy Python Faster-Whisper | **Pure-CPU ONNX bilingual ASR (Whisper int8, MIT)** |
+| **Text-to-Speech (TTS)** | Legacy robotic Piper VITS | **Studio-grade Kokoro-82M neural TTS (Apache-2.0, 24 kHz CPU real-time)** |
+| **Speaker Recognition** | None (or unmaintained Python proxy) | **Built-in NeMo TitaNet household voiceprint gate (Admin / Member / Child / Guest)** |
+| **End-of-Turn Detection** | Raw energy/VAD cutoff on hesitation | **Pure-Rust `tract-onnx` semantic turn-taking (`joey-zhou/openturn-zh-onnx`) + prosodic hold** |
+| **Debugging & Tuning** | Text trace logs only | **Embedded Vue 3 Live Waveform, Millisecond Waterfall & Browser Mic Enrollment HUD (`:8090`)** |
 
 ---
 
@@ -62,10 +66,10 @@ flowchart LR
         WYO["Wyoming TCP (:10400)\nSTT + TTS + Audio Events"]
         VS["Voice Support HTTP (:10900)\n/info, /run, /health"]
         POOL["Bounded CPU ONNX Thread Pool\nClean-Room Apache-2.0 / MIT Weights"]
-        ASR["Streaming ONNX ASR"]
+        ASR["Bilingual ONNX ASR"]
         TTS["Kokoro-82M Neural TTS"]
         SPK["Household Voiceprint Gate\nAdmin / Member / Child / Guest"]
-        TURN["Semantic Turn Detector (v0.2)\nopenturn-zh-onnx"]
+        TURN["Semantic Turn Detector\nopenturn-zh-onnx / Prosodic Hold"]
         HUD["Embedded Vue 3 HUD (:8090)\nLive Waveform + ms Waterfall + Enrollment"]
     end
 
@@ -80,23 +84,58 @@ For wire protocol specs, bounded CPU ONNX thread-pool design, clean-room model l
 
 ---
 
-## Planned Features
+## Key Features
 
 - [x] **Unified Protocol Core**: Native Wyoming TCP (`:10400`) STT/TTS framing plus Home Assistant `2026.12` Voice Support (`:10900`) `/info`, `/run`, and `/health` endpoints.
 - [x] **Focused Minimal Core (`1 + 1 + 1`)**: 1 fast pure-CPU ONNX ASR backend + 1 studio-grade Kokoro-82M TTS engine + 1 local household voiceprint verifier—lean, predictable, zero bloat.
-- [x] **Household Speaker Policy Gate**: Matches incoming speech against locally enrolled voiceprints (`Admin`, `Member`, `Child`, `Guest`) and exposes speaker tags/policy verdicts to block restricted commands from guests or children.
-- [x] **Embedded Millisecond Latency Waterfall HUD (`:8090`)**: Embedded Vue 3 console (`rust-embed`) visualizing real-time SVG waveforms, exact per-stage breakdown (`WakeVerify -> SemanticTurn -> Endpoint -> SpeakerID -> ASR -> TTS`), red-badge rejection tags, and 1-click browser microphone voiceprint enrollment & live verification.
-- [x] **Clean-Room Open Licensing**: Strictly uses Apache-2.0 / MIT / CC0 audio models with zero non-commercial (`CC-BY-NC-ND`) training weights.
-- [x] **Semantic Turn-Taking Extension**: Pure-Rust `tract-onnx` plug-in for Apache-2.0 `joey-zhou/openturn-zh-onnx` (with bounded grace hold) to prevent premature cutoffs when speakers pause mid-sentence.
-- [ ] **1-Click Docker & Home Assistant Add-on**: Drop-in `docker-compose.yml` for local testing with Home Assistant `2026.12` plus official Add-on repository support.
+- [x] **Household Speaker Policy Gate**: Matches incoming speech against locally enrolled voiceprints (`Admin`, `Member`, `Child`, `Guest`) and suppresses restricted commands from guests or children before Home Assistant executes intents.
+- [x] **Embedded Millisecond Latency Waterfall HUD (`:8090`)**: Embedded Vue 3 console (`rust-embed`, Home Assistant Ingress compatible) visualizing real-time SVG waveforms, per-stage latency (`WakeVerify -> SemanticTurn -> Endpoint -> SpeakerID -> ASR -> TTS`), red-badge rejection tags, and 1-click browser microphone voiceprint enrollment & live testing.
+- [x] **Clean-Room Open Licensing**: Strictly uses Apache-2.0 / MIT / CC0 audio models (`Whisper int8`, `Kokoro-82M`, `NeMo TitaNet`, `Silero VAD`) with zero non-commercial (`CC-BY-NC-ND`) weights.
+- [x] **Semantic Turn-Taking Extension**: Pure-Rust `tract-onnx` plug-in for Apache-2.0 `joey-zhou/openturn-zh-onnx` (with bounded grace hold and prosodic fallback) to prevent premature cutoffs when speakers pause mid-sentence.
+- [x] **1-Click Home Assistant Add-on & Multi-Arch GHCR**: Official Add-on manifest (`amd64` + `aarch64` with Sidebar Ingress) plus prebuilt `linux/amd64` & `linux/arm64` containers for Raspberry Pi 5, Intel N100, and home NAS boxes.
 
 ---
 
 ## Quick Start
 
+### Option 1: Home Assistant Add-on (Recommended)
+
+1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
+2. Add this repository URL:
+   ```text
+   https://github.com/joey-zhou/wyoming-one
+   ```
+3. Find **wyoming-one**, click **Install**, then **Start**.
+4. Open the **wyoming-one** sidebar tab (Ingress) to enroll household voices via your browser microphone and inspect live millisecond latency waterfalls.
+5. Add the **Wyoming Protocol** integration pointing to `wyoming-one` on port `10400`, and optionally point **Voice Support** to port `10900`.
+
+### Option 2: Prebuilt Multi-Arch Docker (`linux/amd64` & `linux/arm64`)
+
+```bash
+docker run -d \
+  --name wyoming-one \
+  --restart unless-stopped \
+  -p 10400:10400 \
+  -p 10900:10900 \
+  -p 8090:8090 \
+  -v ./models:/app/models \
+  -v ./data:/app/data \
+  -e WYOMING_ONE_AUTO_PULL_MODELS=true \
+  ghcr.io/joey-zhou/wyoming-one:latest
+```
+
+Or launch a full local dev stack with Home Assistant `2026.12` via Docker Compose:
+
+```bash
+docker compose up -d --build
+```
+
+### Option 3: Build Single Binary from Source
+
 ```bash
 git clone https://github.com/joey-zhou/wyoming-one.git
 cd wyoming-one
+(cd web && npm ci && npm run build)
 cargo build --release
 ./target/release/wyoming-one pull-models
 ./target/release/wyoming-one doctor
@@ -104,17 +143,11 @@ cargo build --release
 ./target/release/wyoming-one serve
 ```
 
-Local development with Home Assistant `2026.12` via Docker Compose:
-
-```bash
-docker compose up -d --build
-```
-
-Default local endpoints:
-- Home Assistant Dev UI: `http://localhost:8123`
+Default endpoints:
 - Wyoming Protocol TCP: `localhost:10400`
-- Home Assistant Voice Support HTTP: `http://localhost:10900`
+- Home Assistant `2026.12` Voice Support HTTP: `http://localhost:10900`
 - Embedded Latency Waterfall & Voiceprint HUD: `http://127.0.0.1:8090`
+- Local HA Dev UI (when using `docker-compose.yml`): `http://localhost:8123`
 
 ---
 
@@ -122,35 +155,39 @@ Default local endpoints:
 
 ```text
 wyoming-one/
-├── Cargo.toml              # Standalone Rust crate (edition 2021, size-optimized release profile)
-├── Dockerfile              # Multi-stage Linux build with jemalloc low-RSS page reclamation
+├── Cargo.toml                 # Standalone Rust crate (edition 2021, size-optimized release profile)
+├── Dockerfile                 # Multi-stage Linux build with jemalloc low-RSS page reclamation
+├── repository.yaml            # Home Assistant Add-on repository manifest
+├── wyoming-one/               # Home Assistant Add-on package (config.yaml, Ingress, i18n, DOCS)
+├── .github/workflows/         # CI (fmt/clippy/test) & native amd64 + arm64 GHCR release workflows
 ├── src/
-│   ├── main.rs             # Zero-unsafe CLI entrypoint (serve, pull-models, enroll, doctor)
-│   ├── config.rs           # Environment config & restricted-intent policy defaults
-│   ├── audio.rs            # PCM16/WAV decoding, anti-aliased resampling & waveform peaks
-│   ├── speaker/            # Household voiceprint cosine matcher, role gate & JSON store
-│   ├── trace.rs            # Millisecond waterfall stage aggregator & broadcast hub
-│   ├── onnx/               # Bounded CPU ONNX pool & Clean-Room Apache-2.0/MIT model loader
-│   ├── turn/               # Optional Clean-Room semantic end-of-turn (`openturn-zh-onnx`)
-│   ├── wyoming/            # Wyoming TCP (:10400) JSONL+PCM framing, ASR & Kokoro TTS
-│   ├── voice_support/      # HA 2026.12 (:10900) /info, /health & /run WebSocket engine
-│   └── hud/                # Embedded Vue 3 latency waterfall HUD (:8090) via rust-embed
-├── web/                    # Vue 3 + TypeScript real-time waveform, waterfall & mic enrollment HUD
-├── docker-compose.yml      # Local Home Assistant 2026.12 + wyoming-one dev stack
+│   ├── main.rs                # Zero-unsafe CLI entrypoint (serve, pull-models, enroll, doctor)
+│   ├── config.rs              # Environment config & restricted-intent policy defaults
+│   ├── audio.rs               # PCM16/WAV decoding, anti-aliased resampling & waveform peaks
+│   ├── speaker/               # Household voiceprint cosine matcher, role gate & JSON store
+│   ├── trace.rs               # Millisecond waterfall stage aggregator & broadcast hub
+│   ├── onnx/                  # Bounded CPU ONNX pool & Clean-Room Apache-2.0/MIT model loader
+│   ├── turn/                  # Optional Clean-Room semantic end-of-turn (`openturn-zh-onnx`)
+│   ├── wyoming/               # Wyoming TCP (:10400) JSONL+PCM framing, ASR & Kokoro TTS
+│   ├── voice_support/         # HA 2026.12 (:10900) /info, /health & /run WebSocket engine
+│   └── hud/                   # Embedded Vue 3 latency waterfall HUD (:8090) via rust-embed
+├── web/                       # Vue 3 + TypeScript real-time waveform, waterfall & mic enrollment HUD
+├── docker-compose.yml         # Local Home Assistant 2026.12 + wyoming-one dev stack
 ├── docs/
-│   └── ARCHITECTURE.md     # Wyoming / Voice Support protocol, ONNX pool & clean-room spec
+│   ├── ARCHITECTURE.md        # Wyoming / Voice Support protocol, ONNX pool & clean-room spec
+│   └── assets/demo.gif        # 15s split-screen benchmark & voiceprint gate demo
 ├── README.md
 ├── README_CN.md
-└── LICENSE                 # Apache License 2.0
+└── LICENSE                    # Apache License 2.0
 ```
 
 ---
 
 ## Roadmap
 
-- **v0.1 (Focused `1+1+1` Core)**: Wyoming `:10400` + HA 2026.12 Voice Support `:10900`, 1 CPU ONNX ASR + Kokoro-82M TTS + household voiceprint verifier, verified with Home Assistant `2026.12` + ESP32-S3 ESPHome satellite.
-- **v0.2 (Waterfall HUD & Semantic Turn)**: Embedded Vue 3 waveform & millisecond waterfall debugger, 1-click browser voiceprint enrollment, and optional `joey-zhou/openturn-zh-onnx` semantic endpointing.
-- **v0.3 (Home Assistant Add-on & ARM64 Polish)**: Official Home Assistant Add-on repository manifest, Raspberry Pi 5 / N100 optimized `arm64`/`amd64` container images, and multi-satellite acoustic profiling.
+- **v0.1.0 (Released)**: Unified Wyoming `:10400` + HA 2026.12 Voice Support `:10900`, `1+1+1` Clean-Room CPU ONNX core (Whisper int8 + Kokoro-82M + NeMo TitaNet), embedded Vue 3 millisecond waterfall & mic enrollment HUD (`:8090` + Ingress), `tract-onnx` semantic turn-taking hook, Home Assistant Add-on, and native `amd64`/`arm64` GHCR images.
+- **v0.2 (Semantic Turn Weights & Streaming Upgrades)**: Hot drop-in weights for `joey-zhou/openturn-zh-onnx` (`wyoming-one pull-models --with-turn`), streaming partial ASR transcripts, and per-satellite acoustic profiling.
+- **v0.3 (Multi-Satellite Smart Routing)**: Room-aware wake arbitration across multiple ESP32-S3 / Voice PE satellites and customizable voiceprint automation webhooks.
 
 ---
 

@@ -1,0 +1,31 @@
+configuration:
+  auto_pull_models:
+    name: 自动拉取洁净许可模型
+    description: 首次启动时自动将 Apache-2.0 / MIT ONNX 权重下载至 /data/models。
+  speaker_threshold:
+    name: 声纹匹配阈值
+    description: 判定为已录入家庭成员所需的余弦相似度阈值（0.10–0.99，默认 0.62）。
+  onnx_threads:
+    name: CPU ONNX 推理线程数
+    description: 单个 ONNX 会话使用的 CPU 线程数（树莓派 5 / N100 建议设为 2）。
+  keep_warm:
+    name: 常驻热加载全部模型
+    description: 同时在内存中常驻 ASR、TTS 与声纹模型（内存占用更高；关闭可保持 <200 MB 常规内存）。
+  semantic_turn:
+    name: 语义判停防误截断
+    description: 说话中途犹豫停顿时延后触发端点截断。
+  turn_threshold:
+    name: 语义判停完成阈值
+    description: 判定语句已说完的概率阈值。
+  turn_grace_ms:
+    name: 停顿宽限续等时长（毫秒）
+    description: 判定语句未说完时额外等待续说的最大毫秒数。
+  asr_language:
+    name: 默认识别语言
+    description: 可选语言提示（如 zh、en）；留空则按每句话自动识别中英文。
+  default_tts_sid:
+    name: 默认 Kokoro 音色编号
+    description: Kokoro-82M 说话人编号（3=英文女声 af_heart，11=英文男声 am_adam，45=中文女声 zf_xiaobei）。
+  restricted_keywords:
+    name: 受限敏感指令关键词
+    description: 逗号分隔的受限操作词表，访客或儿童发声时自动拦截。

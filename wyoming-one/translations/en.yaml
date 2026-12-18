@@ -1,0 +1,31 @@
+configuration:
+  auto_pull_models:
+    name: Auto-download Clean-Room models
+    description: Download Apache-2.0 / MIT ONNX models automatically on first start into /data/models.
+  speaker_threshold:
+    name: Speaker match threshold
+    description: Cosine similarity threshold (0.10–0.99) required to recognize an enrolled household member.
+  onnx_threads:
+    name: CPU ONNX threads
+    description: Number of CPU inference threads per ONNX session (2 is recommended for Pi 5 / N100).
+  keep_warm:
+    name: Keep all ONNX models warm
+    description: Keep ASR, TTS, and SpeakerID resident simultaneously (uses more RAM; disable for <200 MB idle mode).
+  semantic_turn:
+    name: Semantic end-of-turn detection
+    description: Hold mid-sentence hesitation pauses before ending speech detection.
+  turn_threshold:
+    name: Semantic turn threshold
+    description: Completion probability threshold above which a pause ends the command.
+  turn_grace_ms:
+    name: Semantic turn hold grace (ms)
+    description: Extra hold window granted when a pause looks incomplete.
+  asr_language:
+    name: Default ASR language
+    description: Optional ISO language hint (e.g. en, zh). Leave empty for automatic language detection.
+  default_tts_sid:
+    name: Default Kokoro speaker ID
+    description: Kokoro-82M voice ID (3 = af_heart EN, 11 = am_adam EN, 45 = zf_xiaobei ZH).
+  restricted_keywords:
+    name: Restricted action keywords
+    description: Comma-separated phrases blocked when spoken by Guest or Child voices.

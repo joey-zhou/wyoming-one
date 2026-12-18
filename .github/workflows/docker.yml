@@ -1,0 +1,158 @@
+name: Multi-Arch Docker & HA Add-on
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  ENGINE_IMAGE: ghcr.io/joey-zhou/wyoming-one
+  ADDON_IMAGE: ghcr.io/joey-zhou/wyoming-one-addon
+
+jobs:
+  build-per-arch:
+    name: Build (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - name: arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push engine image by digest
+        id: engine
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/${{ matrix.platform.arch }}
+          outputs: type=image,name=${{ env.ENGINE_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=engine-${{ matrix.platform.name }}
+          cache-to: type=gha,scope=engine-${{ matrix.platform.name }},mode=max
+
+      - name: Build and push Home Assistant Add-on image by digest
+        id: addon
+        uses: docker/build-push-action@v6
+        with:
+          context: ./wyoming-one
+          file: ./wyoming-one/Dockerfile
+          platforms: linux/${{ matrix.platform.arch }}
+          build-args: |
+            BUILD_FROM=${{ env.ENGINE_IMAGE }}@${{ steps.engine.outputs.digest }}
+          outputs: type=image,name=${{ env.ADDON_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=addon-${{ matrix.platform.name }}
+          cache-to: type=gha,scope=addon-${{ matrix.platform.name }},mode=max
+
+      - name: Export image digests
+        run: |
+          mkdir -p /tmp/digests/engine /tmp/digests/addon
+          engine_digest="${{ steps.engine.outputs.digest }}"
+          addon_digest="${{ steps.addon.outputs.digest }}"
+          touch "/tmp/digests/engine/${engine_digest#sha256:}"
+          touch "/tmp/digests/addon/${addon_digest#sha256:}"
+
+      - name: Upload digest artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.platform.name }}
+          path: /tmp/digests
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    name: Merge Multi-Arch Manifests
+    needs: build-per-arch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-artifacts: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract engine tags
+        id: engine_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.ENGINE_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Extract Add-on tags
+        id: addon_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.ADDON_IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+
+      - name: Publish multi-arch engine manifest
+        env:
+          META_TAGS: ${{ steps.engine_meta.outputs.tags }}
+        run: |
+          TAGS_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAGS_ARGS+=(--tag "$tag")
+          done <<< "$META_TAGS"
+
+          SPEC_ARGS=()
+          for file in /tmp/digests/engine/*; do
+            SPEC_ARGS+=("${{ env.ENGINE_IMAGE }}@sha256:$(basename "$file")")
+          done
+
+          docker buildx imagetools create "${TAGS_ARGS[@]}" "${SPEC_ARGS[@]}"
+
+      - name: Publish multi-arch Add-on manifest
+        env:
+          META_TAGS: ${{ steps.addon_meta.outputs.tags }}
+        run: |
+          TAGS_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAGS_ARGS+=(--tag "$tag")
+          done <<< "$META_TAGS"
+
+          SPEC_ARGS=()
+          for file in /tmp/digests/addon/*; do
+            SPEC_ARGS+=("${{ env.ADDON_IMAGE }}@sha256:$(basename "$file")")
+          done
+
+          docker buildx imagetools create "${TAGS_ARGS[@]}" "${SPEC_ARGS[@]}"

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-slim AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-slim AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json* ./
 RUN npm ci 2>/dev/null || npm install
@@ -24,6 +24,9 @@ RUN touch src/main.rs src/lib.rs && \
     cargo build --release
 
 FROM debian:bookworm-slim AS runtime
+LABEL org.opencontainers.image.source="https://github.com/joey-zhou/wyoming-one" \
+      org.opencontainers.image.description="Single-binary Rust CPU ONNX voice engine for Home Assistant 2026.12 & Wyoming" \
+      org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libjemalloc2 && \
     ln -s /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so.2 && \
