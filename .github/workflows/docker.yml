@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 env:
@@ -88,6 +88,10 @@ jobs:
     needs: build-per-arch
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository (for release packaging)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@v4
+
       - name: Download digest artifacts
         uses: actions/download-artifact@v4
         with:
@@ -172,3 +176,36 @@ jobs:
 
           docker buildx imagetools create "${TAGS_ARGS[@]}" "${SPEC_ARGS[@]}"
           docker buildx imagetools inspect "${TAGS_ARGS[1]}"
+
+      - name: Upload prebuilt Linux single-binary tarballs to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          OUT="/tmp/release-assets"
+          mkdir -p "$OUT"
+
+          for pair in "linux/amd64:linux-x86_64" "linux/arm64:linux-aarch64"; do
+            PLAT="${pair%%:*}"
+            LABEL="${pair##*:}"
+            STAGE="$OUT/wyoming-one-${TAG}-${LABEL}"
+            mkdir -p "$STAGE"
+            docker pull --platform "$PLAT" "${{ env.ENGINE_IMAGE }}:${VERSION}"
+            CID="$(docker create --platform "$PLAT" "${{ env.ENGINE_IMAGE }}:${VERSION}")"
+            docker cp "${CID}:/usr/local/bin/wyoming-one" "${STAGE}/wyoming-one"
+            docker rm "$CID" >/dev/null
+            chmod 0755 "${STAGE}/wyoming-one"
+            cp README.md LICENSE "$STAGE/"
+            tar -czf "$OUT/wyoming-one-${TAG}-${LABEL}.tar.gz" -C "$OUT" "wyoming-one-${TAG}-${LABEL}"
+          done
+
+          (cd "$OUT" && sha256sum wyoming-one-${TAG}-*.tar.gz > SHA256SUMS.txt)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$OUT/wyoming-one-${TAG}-linux-x86_64.tar.gz" \
+              "$OUT/wyoming-one-${TAG}-linux-aarch64.tar.gz" \
+              "$OUT/SHA256SUMS.txt" \
+              --repo "${{ github.repository }}" --clobber
+          fi

@@ -9,10 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/joey-zhou/wyoming-one/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/joey-zhou/wyoming-one/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/joey-zhou/wyoming-one/actions/workflows/docker.yml"><img alt="Multi-Arch Docker" src="https://github.com/joey-zhou/wyoming-one/actions/workflows/docker.yml/badge.svg" /></a>
+  <a href="https://github.com/joey-zhou/wyoming-one/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/joey-zhou/wyoming-one?color=0F766E" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-1.82%2B-orange?logo=rust" />
   <img alt="Memory" src="https://img.shields.io/badge/内存占用-%3C200MB-0F766E" />
   <img alt="Home Assistant" src="https://img.shields.io/badge/Home%20Assistant-2026.12%20Voice-18BCF2?logo=homeassistant" />
-  <img alt="ONNX CPU" src="https://img.shields.io/badge/推理引擎-纯%20CPU%20ONNX-2563EB" />
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue" />
 </p>
 
@@ -100,14 +102,12 @@ flowchart LR
 
 ### 方式一：Home Assistant Add-on 一键安装（推荐）
 
-1. 在 Home Assistant 中打开 **设置 → 加载项（Add-ons）→ 加载项商店 → 右上角 ⋮ → 仓库（Repositories）**。
-2. 添加本仓库地址：
-   ```text
-   https://github.com/joey-zhou/wyoming-one
-   ```
-3. 找到 **wyoming-one**，点击 **安装** 并 **启动**。
-4. 直接点击侧边栏 **wyoming-one**（Ingress）即可用浏览器麦克风录入家庭成员声纹、实时查看毫秒瀑布图。
-5. 在集成中添加 **Wyoming Protocol** 指向端口 `10400`，按需在 **Voice Support** 指向端口 `10900`。
+[![一键添加至我的 Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjoey-zhou%2Fwyoming-one)
+
+1. 点击上方按钮（或在 Home Assistant 中打开 **设置 → 加载项（Add-ons）→ 加载项商店 → 右上角 ⋮ → 仓库** 手动添加 `https://github.com/joey-zhou/wyoming-one`）。
+2. 找到 **wyoming-one**，点击 **安装** 并 **启动**。
+3. 直接点击侧边栏 **wyoming-one**（Ingress）即可用浏览器麦克风录入家庭成员声纹、实时查看毫秒瀑布图。
+4. 在集成中添加 **Wyoming Protocol** 指向端口 `10400`，按需在 **Voice Support** 指向端口 `10900`。
 
 ### 方式二：预构建多架构 Docker 镜像（`linux/amd64` & `linux/arm64`）
 
@@ -130,7 +130,20 @@ docker run -d \
 docker compose up -d --build
 ```
 
-### 方式三：源码编译单二进制运行
+### 方式三：免编译单二进制直接运行（`linux-x86_64` / `linux-aarch64`）
+
+从 [GitHub Releases](https://github.com/joey-zhou/wyoming-one/releases/latest) 直接下载独立可执行文件（无需 Docker 或 Rust 工具链）：
+
+```bash
+# Linux x86_64 示例（树莓派 5 / ARM64 请换为 linux-aarch64）
+curl -fLO https://github.com/joey-zhou/wyoming-one/releases/latest/download/wyoming-one-v0.1.0-linux-x86_64.tar.gz
+tar -xzf wyoming-one-v0.1.0-linux-x86_64.tar.gz
+cd wyoming-one-v0.1.0-linux-x86_64
+./wyoming-one pull-models
+./wyoming-one serve
+```
+
+### 方式四：源码编译单二进制运行
 
 ```bash
 git clone https://github.com/joey-zhou/wyoming-one.git

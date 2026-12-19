@@ -9,10 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/joey-zhou/wyoming-one/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/joey-zhou/wyoming-one/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/joey-zhou/wyoming-one/actions/workflows/docker.yml"><img alt="Multi-Arch Docker" src="https://github.com/joey-zhou/wyoming-one/actions/workflows/docker.yml/badge.svg" /></a>
+  <a href="https://github.com/joey-zhou/wyoming-one/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/joey-zhou/wyoming-one?color=0F766E" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-1.82%2B-orange?logo=rust" />
   <img alt="Memory" src="https://img.shields.io/badge/RAM-%3C200MB-0F766E" />
   <img alt="Home Assistant" src="https://img.shields.io/badge/Home%20Assistant-2026.12%20Voice-18BCF2?logo=homeassistant" />
-  <img alt="ONNX CPU" src="https://img.shields.io/badge/Inference-Pure%20CPU%20ONNX-2563EB" />
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue" />
 </p>
 
@@ -100,14 +102,12 @@ For wire protocol specs, bounded CPU ONNX thread-pool design, clean-room model l
 
 ### Option 1: Home Assistant Add-on (Recommended)
 
-1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ (top right) → Repositories**.
-2. Add this repository URL:
-   ```text
-   https://github.com/joey-zhou/wyoming-one
-   ```
-3. Find **wyoming-one**, click **Install**, then **Start**.
-4. Open the **wyoming-one** sidebar tab (Ingress) to enroll household voices via your browser microphone and inspect live millisecond latency waterfalls.
-5. Add the **Wyoming Protocol** integration pointing to `wyoming-one` on port `10400`, and optionally point **Voice Support** to port `10900`.
+[![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjoey-zhou%2Fwyoming-one)
+
+1. Click the button above (or go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories** and add `https://github.com/joey-zhou/wyoming-one`).
+2. Find **wyoming-one**, click **Install**, then **Start**.
+3. Open the **wyoming-one** sidebar tab (Ingress) to enroll household voices via your browser microphone and inspect live millisecond latency waterfalls.
+4. Add the **Wyoming Protocol** integration pointing to `wyoming-one` on port `10400`, and optionally point **Voice Support** to port `10900`.
 
 ### Option 2: Prebuilt Multi-Arch Docker (`linux/amd64` & `linux/arm64`)
 
@@ -130,7 +130,20 @@ Or launch a full local dev stack with Home Assistant `2026.12` via Docker Compos
 docker compose up -d --build
 ```
 
-### Option 3: Build Single Binary from Source
+### Option 3: Prebuilt Single Binary (`linux-x86_64` / `linux-aarch64`)
+
+Download the standalone binary from [GitHub Releases](https://github.com/joey-zhou/wyoming-one/releases/latest) (no Docker or Rust toolchain required):
+
+```bash
+# Example for Linux x86_64 (use linux-aarch64 for Raspberry Pi 5 / ARM64)
+curl -fLO https://github.com/joey-zhou/wyoming-one/releases/latest/download/wyoming-one-v0.1.0-linux-x86_64.tar.gz
+tar -xzf wyoming-one-v0.1.0-linux-x86_64.tar.gz
+cd wyoming-one-v0.1.0-linux-x86_64
+./wyoming-one pull-models
+./wyoming-one serve
+```
+
+### Option 4: Build Single Binary from Source
 
 ```bash
 git clone https://github.com/joey-zhou/wyoming-one.git
