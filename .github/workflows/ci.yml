@@ -37,6 +37,9 @@ jobs:
       - name: Cache Cargo registry & build
         uses: Swatinem/rust-cache@v2
 
+      - name: Ensure sherpa-onnx-sys rebuilds native static libraries cleanly
+        run: rm -rf target/debug/build/sherpa-onnx-sys-* target/debug/.fingerprint/sherpa-onnx-sys-*
+
       - name: Check formatting
         run: cargo fmt --check
 
