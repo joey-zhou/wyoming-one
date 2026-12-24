@@ -49,6 +49,9 @@ export interface StatusResponse {
   wyoming_port: number;
   voice_support_port: number;
   hud_port: number;
+  asr_profile: 'whisper' | 'sensevoice' | 'parakeet';
+  no_speech_grace_ms: number;
+  openai_api: boolean;
   speaker_threshold: number;
   speaker_count: number;
   rss_mb?: number | null;
@@ -58,6 +61,39 @@ export interface StatusResponse {
   semantic_turn_grace_ms: number;
   models: ModelAuditItem[];
   summary: WaterfallSummary;
+}
+
+export interface VerboseSpeakerInfo {
+  name: string;
+  role: SpeakerRole;
+  score: number;
+  threshold: number;
+  authorized: boolean;
+  blocked_reason?: string | null;
+  refusal_text?: string | null;
+}
+
+export interface VerboseTranscription {
+  task: string;
+  language: string;
+  duration: number;
+  text: string;
+  speaker?: VerboseSpeakerInfo | null;
+  stages: StageTiming[];
+  total_ms: number;
+  waveform: number[];
+}
+
+export interface PlaygroundResult {
+  transcript: string;
+  durationSec: number;
+  speaker: VerboseSpeakerInfo | null;
+  ttsUrl: string | null;
+  ttsTtfbMs: number | null;
+  stages: StageTiming[];
+  totalMs: number;
+  waveform: number[];
+  error?: string | null;
 }
 
 export interface SpeakerSummary {

@@ -18,6 +18,8 @@ read_opt() {
 
 export WYOMING_ONE_MODELS_DIR="/data/models"
 export WYOMING_ONE_DATA_DIR="/data/speakers"
+export WYOMING_ONE_ASR_PROFILE="$(read_opt asr_profile whisper)"
+export WYOMING_ONE_NO_SPEECH_GRACE_MS="$(read_opt no_speech_grace_ms 1500)"
 export WYOMING_ONE_SPEAKER_THRESHOLD="$(read_opt speaker_threshold 0.62)"
 export WYOMING_ONE_ONNX_THREADS="$(read_opt onnx_threads 2)"
 export WYOMING_ONE_KEEP_WARM="$(read_opt keep_warm false)"
@@ -32,10 +34,10 @@ mkdir -p "$WYOMING_ONE_MODELS_DIR" "$WYOMING_ONE_DATA_DIR"
 
 AUTO_PULL="$(read_opt auto_pull_models true)"
 if [ "$AUTO_PULL" = "true" ]; then
-  if ! wyoming-one doctor >/dev/null 2>&1; then
-    echo "[wyoming-one add-on] Pulling Clean-Room (Apache-2.0 / MIT) ONNX models into $WYOMING_ONE_MODELS_DIR ..."
-    wyoming-one pull-models
+  if ! wyoming-one --asr-profile "$WYOMING_ONE_ASR_PROFILE" doctor >/dev/null 2>&1; then
+    echo "[wyoming-one add-on] Pulling Clean-Room ONNX models (asr_profile=$WYOMING_ONE_ASR_PROFILE) into $WYOMING_ONE_MODELS_DIR ..."
+    wyoming-one --asr-profile "$WYOMING_ONE_ASR_PROFILE" pull-models
   fi
 fi
 
-exec wyoming-one serve
+exec wyoming-one serve --asr-profile "$WYOMING_ONE_ASR_PROFILE" --no-speech-grace-ms "$WYOMING_ONE_NO_SPEECH_GRACE_MS"

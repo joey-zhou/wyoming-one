@@ -506,3 +506,89 @@ body {
   font-size: 12px;
   padding: 10px 0;
 }
+
+.playground-panel {
+  border-color: #164e63;
+  background: linear-gradient(180deg, #0d1a2b 0%, var(--surface) 100%);
+}
+
+.pg-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.pg-select {
+  background: var(--surface-2);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.pg-select:focus {
+  border-color: #06b6d4;
+}
+
+.btn.hold-talk {
+  background: #0e7490;
+  border-color: #22d3ee;
+  color: #ecfeff;
+  min-width: 170px;
+  padding: 8px 16px;
+  user-select: none;
+  touch-action: none;
+}
+
+.btn.hold-talk:hover:not(:disabled) {
+  background: #0891b2;
+}
+
+.btn.hold-talk.recording {
+  background: #991b1b;
+  border-color: #f87171;
+  color: #fef2f2;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
+}
+
+.pg-result {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.pg-result.blocked {
+  background: var(--bad-card);
+  border-color: #7f1d1d;
+}
+
+.pg-result-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.pg-audio {
+  width: 100%;
+  height: 32px;
+  margin: 8px 0 4px;
+}
+
+.pg-api-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.pg-api-hint code {
+  color: #67e8f9;
+}

@@ -14,9 +14,9 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
 
 use crate::audio::{f32_to_pcm16_le_bytes, TARGET_SAMPLE_RATE};
-use crate::config::Config;
+use crate::config::{AsrProfile, Config};
 use crate::onnx::models::{
-    resolve_asr_files, resolve_kokoro_files, resolve_speaker_model, resolve_vad_model,
+    resolve_asr_files_for_profile, resolve_kokoro_files, resolve_speaker_model, resolve_vad_model,
     AsrModelFiles,
 };
 
@@ -68,8 +68,9 @@ pub const KOKORO_VOICES: &[KokoroVoice] = &[
     },
 ];
 
-/// Resolves a Wyoming voice name + target text into a Kokoro speaker ID (`sid`).
+/// Resolves a Wyoming or OpenAI voice name + target text into a Kokoro speaker ID (`sid`).
 pub fn resolve_kokoro_sid(voice_name: Option<&str>, text: &str, default_sid: i32) -> i32 {
+    let has_cjk = text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     if let Some(name) = voice_name {
         let lower = name.trim().to_ascii_lowercase();
         if let Some(v) = KOKORO_VOICES.iter().find(|v| v.id == lower) {
@@ -81,15 +82,32 @@ pub fn resolve_kokoro_sid(voice_name: Option<&str>, text: &str, default_sid: i32
         if lower.starts_with("zh") || lower.contains("xiaobei") {
             return 45;
         }
+        if lower.contains("xiaoxiao") {
+            return 47;
+        }
         if lower.contains("yunjian") {
             return 49;
         }
         if lower.contains("heart") {
             return 3;
         }
+        if lower.contains("bella") {
+            return 2;
+        }
+        if lower.contains("adam") {
+            return 11;
+        }
+        // Map common OpenAI TTS voice presets while letting CJK text auto-select Mandarin voices.
+        if !has_cjk {
+            match lower.as_str() {
+                "alloy" | "nova" | "shimmer" => return 3,
+                "coral" | "sage" => return 2,
+                "echo" | "onyx" | "fable" | "ash" => return 11,
+                _ => {}
+            }
+        }
     }
-    // Auto-select Mandarin voice for CJK text when no explicit voice was requested.
-    if text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+    if has_cjk {
         45
     } else if default_sid > 0 {
         default_sid
@@ -110,6 +128,7 @@ enum AsrSession {
     Offline {
         recognizer: OfflineRecognizer,
         language: String,
+        supports_lang_hint: bool,
     },
     Online(OnlineRecognizer),
 }
@@ -154,6 +173,10 @@ impl OnnxPool {
 
     pub fn models_dir(&self) -> &std::path::Path {
         &self.config.models_dir
+    }
+
+    pub fn asr_profile(&self) -> AsrProfile {
+        self.config.asr_profile
     }
 
     /// Periodically releases idle heavy ONNX sessions in low-memory mode to keep baseline RSS small.
@@ -313,7 +336,11 @@ impl OnnxPool {
             .map_err(|_| "ASR session lock poisoned".to_string())?;
         let needs_reload = match guard.session.as_ref() {
             None => true,
-            Some(AsrSession::Offline { language, .. }) => *language != target_lang,
+            Some(AsrSession::Offline {
+                language,
+                supports_lang_hint,
+                ..
+            }) => *supports_lang_hint && *language != target_lang,
             Some(AsrSession::Online(_)) => false,
         };
         if needs_reload {
@@ -480,12 +507,14 @@ impl OnnxPool {
     }
 
     fn load_asr_session(&self, target_lang: &str) -> Result<AsrSession, String> {
-        let files = resolve_asr_files(&self.config.models_dir).ok_or_else(|| {
-            format!(
-                "ASR model missing in {}; run `wyoming-one pull-models`",
-                self.config.models_dir.join("asr").display()
-            )
-        })?;
+        let profile = self.config.asr_profile;
+        let files =
+            resolve_asr_files_for_profile(&self.config.models_dir, profile).ok_or_else(|| {
+                format!(
+                    "ASR model for profile '{profile}' missing in {}; run `wyoming-one pull-models --asr-profile {profile}`",
+                    self.config.models_dir.join("asr").display()
+                )
+            })?;
 
         match files {
             AsrModelFiles::Whisper {
@@ -513,6 +542,62 @@ impl OnnxPool {
                 Ok(AsrSession::Offline {
                     recognizer: rec,
                     language: target_lang.to_string(),
+                    supports_lang_hint: true,
+                })
+            }
+            AsrModelFiles::SenseVoice { model, tokens } => {
+                let lang = if target_lang.is_empty() {
+                    "auto"
+                } else {
+                    target_lang
+                };
+                let mut cfg = OfflineRecognizerConfig::default();
+                cfg.model_config.sense_voice.model = Some(path_to_string(&model));
+                cfg.model_config.sense_voice.language = Some(lang.to_string());
+                cfg.model_config.sense_voice.use_itn = true;
+                cfg.model_config.tokens = Some(path_to_string(&tokens));
+                cfg.model_config.num_threads = self.config.onnx_threads;
+                cfg.model_config.provider = Some("cpu".to_string());
+
+                let rec = OfflineRecognizer::create(&cfg).ok_or_else(|| {
+                    format!(
+                        "failed to initialize SenseVoice ASR from {}",
+                        model.display()
+                    )
+                })?;
+                info!(model = %model.display(), lang, "loaded Clean-Room SenseVoice-Small ASR session");
+                Ok(AsrSession::Offline {
+                    recognizer: rec,
+                    language: target_lang.to_string(),
+                    supports_lang_hint: true,
+                })
+            }
+            AsrModelFiles::ParakeetTdt {
+                encoder,
+                decoder,
+                joiner,
+                tokens,
+            } => {
+                let mut cfg = OfflineRecognizerConfig::default();
+                cfg.model_config.transducer.encoder = Some(path_to_string(&encoder));
+                cfg.model_config.transducer.decoder = Some(path_to_string(&decoder));
+                cfg.model_config.transducer.joiner = Some(path_to_string(&joiner));
+                cfg.model_config.tokens = Some(path_to_string(&tokens));
+                cfg.model_config.model_type = Some("nemo_transducer".to_string());
+                cfg.model_config.num_threads = self.config.onnx_threads;
+                cfg.model_config.provider = Some("cpu".to_string());
+
+                let rec = OfflineRecognizer::create(&cfg).ok_or_else(|| {
+                    format!(
+                        "failed to initialize Parakeet-TDT ASR from {}",
+                        encoder.display()
+                    )
+                })?;
+                info!(encoder = %encoder.display(), "loaded Clean-Room Parakeet-TDT ASR session");
+                Ok(AsrSession::Offline {
+                    recognizer: rec,
+                    language: String::new(),
+                    supports_lang_hint: false,
                 })
             }
             AsrModelFiles::StreamingTransducer {

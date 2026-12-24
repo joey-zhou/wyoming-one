@@ -1,7 +1,50 @@
 use std::env;
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Selectable Clean-Room ASR model profile (`--asr-profile` / `WYOMING_ONE_ASR_PROFILE`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsrProfile {
+    #[default]
+    Whisper,
+    SenseVoice,
+    Parakeet,
+}
+
+impl AsrProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Whisper => "whisper",
+            Self::SenseVoice => "sensevoice",
+            Self::Parakeet => "parakeet",
+        }
+    }
+}
+
+impl fmt::Display for AsrProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AsrProfile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "whisper" | "whisper-tiny" | "tiny" => Ok(Self::Whisper),
+            "sensevoice" | "sense-voice" | "sensevoice-small" => Ok(Self::SenseVoice),
+            "parakeet" | "parakeet-tdt" | "nemo-parakeet" => Ok(Self::Parakeet),
+            other => Err(format!(
+                "invalid asr profile '{other}', expected one of: whisper, sensevoice, parakeet"
+            )),
+        }
+    }
+}
 
 /// Runtime configuration parsed from environment variables with safe local defaults.
 #[derive(Debug, Clone)]
@@ -26,8 +69,13 @@ pub struct Config {
     pub default_tts_sid: i32,
     /// Default Kokoro speaking speed multiplier.
     pub default_tts_speed: f32,
-    /// Optional explicit language hint for Whisper ("zh", "en", or empty for auto).
+    /// Active Clean-Room ASR model profile (`whisper`, `sensevoice`, or `parakeet`).
+    pub asr_profile: AsrProfile,
+    /// Optional explicit language hint for ASR ("zh", "en", or empty for auto).
     pub asr_language: String,
+    /// Wait window (ms) after an accepted wake word before emitting `stt-vad-waiting` (0 disables).
+    /// Defaults to 1500 ms to align with upstream `OHF-Voice/app-voice-support` PR #51.
+    pub no_speech_grace_ms: u64,
     /// Maximum audio duration (ms) buffered per HA 2026.12 Voice Support `/run` session.
     pub max_run_ms: u64,
     /// Optional semantic end-of-turn extension (`joey-zhou/openturn-zh-onnx`, Apache-2.0).
@@ -68,7 +116,9 @@ impl Default for Config {
             idle_unload_secs: 20,
             default_tts_sid: 0,
             default_tts_speed: 1.0,
+            asr_profile: AsrProfile::Whisper,
             asr_language: String::new(),
+            no_speech_grace_ms: 1_500,
             max_run_ms: 30_000,
             semantic_turn_enabled: true,
             semantic_turn_threshold: 0.55,
@@ -144,8 +194,18 @@ impl Config {
         if let Some(speed) = parse_env::<f32>("WYOMING_ONE_TTS_SPEED") {
             cfg.default_tts_speed = speed.clamp(0.5, 2.0);
         }
+        if let Ok(v) = env::var("WYOMING_ONE_ASR_PROFILE") {
+            if let Ok(profile) = AsrProfile::from_str(&v) {
+                cfg.asr_profile = profile;
+            }
+        }
         if let Ok(v) = env::var("WYOMING_ONE_ASR_LANG") {
             cfg.asr_language = v.trim().to_string();
+        }
+        if let Some(ms) = parse_env::<u64>("WYOMING_ONE_NO_SPEECH_GRACE_MS") {
+            cfg.no_speech_grace_ms = ms.min(5_000);
+        } else if let Some(secs) = parse_env::<f32>("WYOMING_ONE_PAUSE_SECONDS") {
+            cfg.no_speech_grace_ms = (secs.clamp(0.0, 5.0) * 1000.0).round() as u64;
         }
         if let Some(ms) = parse_env::<u64>("WYOMING_ONE_MAX_RUN_MS") {
             cfg.max_run_ms = ms.clamp(5_000, 120_000);

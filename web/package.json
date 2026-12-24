@@ -1,6 +1,6 @@
 {
   "name": "wyoming-one-hud",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Embedded Vue 3 real-time waveform, millisecond latency waterfall debugger, and household voiceprint enrollment HUD for wyoming-one",

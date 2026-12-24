@@ -1,3 +1,5 @@
+pub mod openai;
+
 use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -16,8 +18,8 @@ use tokio::net::TcpListener;
 use tracing::info;
 
 use crate::audio::decode_wav_bytes_to_16k_mono;
-use crate::config::{Config, VERSION};
-use crate::onnx::models::{audit_models, ModelAuditItem};
+use crate::config::{AsrProfile, Config, VERSION};
+use crate::onnx::models::{audit_models_for_profile, ModelAuditItem};
 use crate::onnx::OnnxPool;
 use crate::speaker::{SpeakerMatch, SpeakerRole, SpeakerStore, SpeakerSummary};
 use crate::trace::{current_process_rss_mb, TraceHub, UtteranceTrace, WaterfallSummary};
@@ -43,6 +45,9 @@ struct StatusResponse {
     wyoming_port: u16,
     voice_support_port: u16,
     hud_port: u16,
+    asr_profile: AsrProfile,
+    no_speech_grace_ms: u64,
+    openai_api: bool,
     speaker_threshold: f32,
     speaker_count: usize,
     rss_mb: Option<f32>,
@@ -76,6 +81,7 @@ pub fn build_router(state: Arc<HudState>) -> Router {
         .route("/api/speakers/verify", post(verify_speaker_wav))
         .route("/api/speakers/{id}", delete(delete_speaker))
         .route("/api/turn/check", post(check_turn_wav))
+        .merge(openai::openai_router())
         .fallback(static_asset_handler)
         .with_state(state)
 }
@@ -99,7 +105,7 @@ async fn static_asset_handler(uri: Uri) -> impl IntoResponse {
         return asset_response(path, asset.data.into_owned());
     }
     // SPA history fallback for non-API routes.
-    if !path.starts_with("api/") && !path.starts_with("ws/") {
+    if !path.starts_with("api/") && !path.starts_with("ws/") && !path.starts_with("v1/") {
         if let Some(index) = HudAssets::get("index.html") {
             return asset_response("index.html", index.data.into_owned());
         }
@@ -135,6 +141,9 @@ async fn status_handler(State(state): State<Arc<HudState>>) -> Json<StatusRespon
         wyoming_port: state.config.wyoming_port,
         voice_support_port: state.config.voice_support_port,
         hud_port: state.config.hud_port,
+        asr_profile: state.config.asr_profile,
+        no_speech_grace_ms: state.config.no_speech_grace_ms,
+        openai_api: true,
         speaker_threshold: state.config.speaker_threshold,
         speaker_count: state.speakers.list().len(),
         rss_mb: current_process_rss_mb(),
@@ -142,7 +151,7 @@ async fn status_handler(State(state): State<Arc<HudState>>) -> Json<StatusRespon
         semantic_turn_onnx_loaded: state.turn.has_onnx_model(),
         semantic_turn_threshold: state.turn.threshold(),
         semantic_turn_grace_ms: state.turn.grace_ms(),
-        models: audit_models(&state.config.models_dir),
+        models: audit_models_for_profile(&state.config.models_dir, state.config.asr_profile),
         summary: state.traces.summarize(),
     })
 }

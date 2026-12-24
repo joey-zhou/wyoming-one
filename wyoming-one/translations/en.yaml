@@ -1,7 +1,13 @@
 configuration:
   auto_pull_models:
     name: Auto-download Clean-Room models
-    description: Download Apache-2.0 / MIT ONNX models automatically on first start into /data/models.
+    description: Download clean-room ONNX models automatically on first start into /data/models.
+  asr_profile:
+    name: ASR model profile
+    description: whisper (default, <200 MB RAM), sensevoice (fast ZH/EN/JA/KO/YUE int8), or parakeet (fast EN + 24 EU languages TDT).
+  no_speech_grace_ms:
+    name: Post-wake no-speech grace (ms)
+    description: Wait window after an accepted wake word before sending stt-vad-waiting (default 1500 ms per app-voice-support PR #51; 0 disables).
   speaker_threshold:
     name: Speaker match threshold
     description: Cosine similarity threshold (0.10–0.99) required to recognize an enrolled household member.

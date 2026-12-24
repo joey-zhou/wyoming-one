@@ -42,6 +42,8 @@ struct AppInfoResponse {
     api_version: u32,
     wake_words: Vec<WakeWordSpec>,
     max_run_ms: u64,
+    no_speech_grace_ms: u64,
+    pause_seconds: f32,
 }
 
 pub fn build_router(state: Arc<VoiceSupportState>) -> Router {
@@ -70,6 +72,8 @@ async fn info_handler(State(state): State<Arc<VoiceSupportState>>) -> Json<AppIn
         api_version: VOICE_SUPPORT_API_VERSION,
         wake_words: state.config.wake_words.clone(),
         max_run_ms: state.config.max_run_ms,
+        no_speech_grace_ms: state.config.no_speech_grace_ms,
+        pause_seconds: state.config.no_speech_grace_ms as f32 / 1000.0,
     })
 }
 
@@ -167,6 +171,10 @@ async fn handle_run_socket(socket: WebSocket, state: Arc<VoiceSupportState>) {
         &run_start,
         &state.config.wake_words,
         state.config.max_run_ms,
+    )
+    .with_default_pause_grace(
+        state.config.no_speech_grace_ms,
+        run_start.pause_seconds.is_some(),
     );
     let silero_vad = run_start
         .silence_seconds
@@ -351,6 +359,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(body).expect("valid json");
         assert_eq!(parsed["api_version"], 1);
         assert_eq!(parsed["max_run_ms"], 30000);
+        assert_eq!(parsed["no_speech_grace_ms"], 1500);
+        assert_eq!(parsed["pause_seconds"], 1.5);
         assert!(!parsed["wake_words"]
             .as_array()
             .expect("wake_words")

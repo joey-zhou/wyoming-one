@@ -1,7 +1,13 @@
 configuration:
   auto_pull_models:
     name: 自动拉取洁净许可模型
-    description: 首次启动时自动将 Apache-2.0 / MIT ONNX 权重下载至 /data/models。
+    description: 首次启动时自动将洁净许可 ONNX 权重下载至 /data/models。
+  asr_profile:
+    name: ASR 模型档位
+    description: whisper（默认，<200 MB 内存）、sensevoice（极速中英日韩粤 int8）或 parakeet（极速英文与 24 种欧洲语言 TDT）。
+  no_speech_grace_ms:
+    name: 唤醒后无话宽限（毫秒）
+    description: 唤醒通过后等待用户开口再发 stt-vad-waiting 的时长（对齐上游 PR #51 默认 1500 ms，设为 0 关闭）。
   speaker_threshold:
     name: 声纹匹配阈值
     description: 判定为已录入家庭成员所需的余弦相似度阈值（0.10–0.99，默认 0.62）。

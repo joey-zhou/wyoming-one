@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Added OpenAI-compatible audio HTTP endpoints on `:8090` (`GET /v1/models`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`) with CORS and optional speaker role response headers.
+- Added selectable Clean-Room ASR profiles (`--asr-profile whisper|sensevoice|parakeet` and add-on option `asr_profile`) with isolated model subdirectories.
+- Aligned post-wake no-speech grace with upstream `OHF-Voice/app-voice-support` PR #51 (`no_speech_grace_ms: 1500`, `stt-vad-waiting` event).
+- Added the browser-based **Quick Voice Playground** card in the HUD for zero-HA hold-to-talk ASR + Voiceprint + Kokoro TTS + waterfall testing.
+
 ## 0.1.0
 
 - Initial release of the `wyoming-one` Home Assistant Add-on (`amd64` + `aarch64`).

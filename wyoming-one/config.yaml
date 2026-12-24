@@ -1,9 +1,9 @@
 name: wyoming-one
-version: "0.1.0"
+version: "0.2.0"
 slug: wyoming_one
 description: >-
-  Single-binary Rust CPU ONNX voice engine for Home Assistant 2026.12 & Wyoming
-  (ASR, Kokoro-82M TTS, household voiceprint guard, Voice Support :10900 & live waterfall HUD).
+  29 MB single-binary Rust CPU ONNX voice engine — Drop-in Wyoming (:10400),
+  HA 2026.12 Voice Support (:10900), and OpenAI Audio API (:8090 /v1/audio/*).
 url: https://github.com/joey-zhou/wyoming-one
 image: ghcr.io/joey-zhou/wyoming-one-addon
 arch:
@@ -25,9 +25,11 @@ ports:
 ports_description:
   10400/tcp: Wyoming protocol (STT + Kokoro-82M TTS)
   10900/tcp: Home Assistant 2026.12 Voice Support (/info, /run, /health)
-  8090/tcp: Live Millisecond Latency Waterfall & Voiceprint HUD
+  8090/tcp: Live Waterfall HUD, Quick Voice Playground & OpenAI Audio API (/v1/*)
 options:
   auto_pull_models: true
+  asr_profile: whisper
+  no_speech_grace_ms: 1500
   speaker_threshold: 0.62
   onnx_threads: 2
   keep_warm: false
@@ -39,6 +41,8 @@ options:
   restricted_keywords: "unlock,open the door,open front door,open garage,disarm,disable alarm,开锁,解锁,打开门锁,撤防"
 schema:
   auto_pull_models: bool
+  asr_profile: list(whisper|sensevoice|parakeet)
+  no_speech_grace_ms: int(0,5000)
   speaker_threshold: float(0.1,0.99)
   onnx_threads: int(1,16)
   keep_warm: bool

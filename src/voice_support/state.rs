@@ -34,6 +34,9 @@ pub struct RunStart {
     pub wake_word_audio_ms: u64,
     #[serde(default)]
     pub silence_seconds: Option<f32>,
+    /// Optional per-run override (seconds) before emitting `stt-vad-waiting` when no speech starts.
+    #[serde(default)]
+    pub pause_seconds: Option<f32>,
 }
 
 /// Outbound Home Assistant pipeline events emitted over `/run`.
@@ -48,6 +51,8 @@ pub enum OutboundEvent {
     WakeWordRejected {
         wake_word_output: WakeWordRejectedOutput,
     },
+    #[serde(rename = "stt-vad-waiting")]
+    SttVadWaiting { timestamp: u64 },
     #[serde(rename = "stt-vad-start")]
     SttVadStart { timestamp: u64 },
     #[serde(rename = "stt-vad-end")]
@@ -281,6 +286,9 @@ pub struct VoiceSupportMachine {
     pub silence_accum_ms: u64,
     pub turn_checked_this_pause: bool,
     pub turn_hold_grace_ms: u64,
+    /// Post-wake wait budget (ms) before emitting `stt-vad-waiting` (0 disables; default 1500 ms).
+    pub pause_grace_ms: u64,
+    pub waiting_emitted: bool,
     pub noise_floor_rms: f32,
 }
 
@@ -312,6 +320,11 @@ impl VoiceSupportMachine {
             .silence_seconds
             .map(|s| (s.clamp(0.15, 10.0) * 1000.0).round() as u64);
 
+        let pause_grace_ms = start
+            .pause_seconds
+            .map(|s| (s.clamp(0.0, 5.0) * 1000.0).round() as u64)
+            .unwrap_or(0);
+
         Self {
             phase,
             matched_wake_id,
@@ -326,8 +339,18 @@ impl VoiceSupportMachine {
             silence_accum_ms: 0,
             turn_checked_this_pause: false,
             turn_hold_grace_ms: 0,
+            pause_grace_ms,
+            waiting_emitted: false,
             noise_floor_rms: 0.008,
         }
+    }
+
+    /// Sets the default post-wake no-speech wait window (ms) when `run-start.pause_seconds` is omitted.
+    pub fn with_default_pause_grace(mut self, default_ms: u64, explicit_override: bool) -> Self {
+        if !explicit_override && self.matched_wake_id.is_some() {
+            self.pause_grace_ms = default_ms.min(5_000);
+        }
+        self
     }
 
     /// Evaluates wake-word verification once enough audio is buffered (or stream closed).
@@ -491,6 +514,17 @@ impl VoiceSupportMachine {
                 let frame_rms = rms_energy(&samples);
                 self.noise_floor_rms = self.noise_floor_rms * 0.9 + frame_rms * 0.1;
                 self.speech_frames = 0;
+                // Wait `pause_grace_ms` (default 1.5s, aligned with app-voice-support PR #51)
+                // before emitting `stt-vad-waiting` so commands spoken right after wake aren't cut off.
+                if self.pause_grace_ms > 0
+                    && !self.waiting_emitted
+                    && current_ms.saturating_sub(self.wake_word_audio_ms) >= self.pause_grace_ms
+                {
+                    self.waiting_emitted = true;
+                    out.events.push(OutboundEvent::SttVadWaiting {
+                        timestamp: current_ms,
+                    });
+                }
             } else {
                 self.silence_accum_ms = self.silence_accum_ms.saturating_add(VAD_WINDOW_MS);
                 if self.silence_accum_ms >= silence_limit_ms && !self.turn_checked_this_pause {
@@ -604,6 +638,7 @@ mod tests {
             wake_word_phrase: Some("Internal - Okay Nabu".to_string()),
             wake_word_audio_ms: 600,
             silence_seconds: Some(0.4),
+            pause_seconds: None,
         };
         let mut machine = VoiceSupportMachine::new(&start, &offered, 30_000);
         let mut buf = RollingAudioBuffer::new(30_000);
@@ -654,6 +689,51 @@ mod tests {
             }
         );
 
+        // Verify `1.5s` post-wake no-speech grace (aligned with OHF-Voice/app-voice-support PR #51):
+        // speech starting at 0.8s suppresses `stt-vad-waiting`, while >=1.5s silence emits it once.
+        assert_eq!(crate::config::Config::default().no_speech_grace_ms, 1_500);
+        let wake_start = RunStart {
+            satellite_id: Some("assist_satellite.desk".to_string()),
+            wake_word_phrase: Some("okay nabu".to_string()),
+            wake_word_audio_ms: 600,
+            silence_seconds: Some(0.4),
+            pause_seconds: None,
+        };
+        let mut early_cmd = VoiceSupportMachine::new(&wake_start, &offered, 30_000)
+            .with_default_pause_grace(1_500, false);
+        let mut early_buf = RollingAudioBuffer::new(30_000);
+        early_buf.push(&tone_pcm(200, 0.002));
+        early_buf.push(&tone_pcm(400, 0.35));
+        let fresh_arb = SatelliteArbiter::default();
+        assert!(early_cmd
+            .step_wake_verify(&early_buf, &fresh_arb, wake_start.satellite_id.as_deref())
+            .is_some());
+        early_buf.push(&silence_pcm(800));
+        early_buf.push(&tone_pcm(300, 0.30));
+        let early_events = early_cmd.step_endpointing(&early_buf, adaptive_rms_is_speech);
+        assert!(early_events
+            .iter()
+            .all(|e| !matches!(e, OutboundEvent::SttVadWaiting { .. })));
+        assert!(early_events
+            .iter()
+            .any(|e| matches!(e, OutboundEvent::SttVadStart { .. })));
+
+        let mut silent_wait = VoiceSupportMachine::new(&wake_start, &offered, 30_000)
+            .with_default_pause_grace(1_500, false);
+        let mut wait_buf = RollingAudioBuffer::new(30_000);
+        wait_buf.push(&tone_pcm(200, 0.002));
+        wait_buf.push(&tone_pcm(400, 0.35));
+        assert!(silent_wait
+            .step_wake_verify(&wait_buf, &SatelliteArbiter::default(), Some("sat.wait"))
+            .is_some());
+        wait_buf.push(&silence_pcm(1_600));
+        let wait_events = silent_wait.step_endpointing(&wait_buf, adaptive_rms_is_speech);
+        assert_eq!(wait_events.len(), 1);
+        assert!(matches!(
+            wait_events[0],
+            OutboundEvent::SttVadWaiting { timestamp } if timestamp >= 2_100
+        ));
+
         // 3. Silent false wake is rejected cleanly without entering endpointing.
         let fresh_arbiter = SatelliteArbiter::default();
         let mut false_machine = VoiceSupportMachine::new(&start, &offered, 30_000);
@@ -675,6 +755,7 @@ mod tests {
             wake_word_phrase: None,
             wake_word_audio_ms: 0,
             silence_seconds: Some(0.35),
+            pause_seconds: None,
         };
         let mut machine = VoiceSupportMachine::new(&start, &[], 30_000);
         let mut buf = RollingAudioBuffer::new(30_000);

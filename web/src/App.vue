@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type {
+  PlaygroundResult,
   SpeakerMatch,
   SpeakerRole,
   SpeakerSummary,
+  StageTiming,
   StatusResponse,
   UtteranceTrace,
+  VerboseTranscription,
 } from './types';
 import { startMicWavRecording, type MicRecordingHandle } from './utils/wav';
 
@@ -13,7 +16,20 @@ const status = ref<StatusResponse | null>(null);
 const traces = ref<UtteranceTrace[]>([]);
 const speakers = ref<SpeakerSummary[]>([]);
 const wsConnected = ref(false);
-const filterMode = ref<'all' | 'blocked' | 'wyoming' | 'voice_support'>('all');
+const filterMode = ref<'all' | 'blocked' | 'wyoming' | 'voice_support' | 'openai'>('all');
+
+// Quick Voice Playground (zero-HA end-to-end test via OpenAI /v1/audio/*)
+const pgVoice = ref('alloy');
+const pgLang = ref('');
+const pgSpeed = ref(1.0);
+const pgState = ref<'idle' | 'recording' | 'running'>('idle');
+const pgLevel = ref(0);
+const pgStatus = ref('');
+const pgResult = ref<PlaygroundResult | null>(null);
+const pgFileInput = ref<HTMLInputElement | null>(null);
+const pgAudioEl = ref<HTMLAudioElement | null>(null);
+let pgRec: MicRecordingHandle | null = null;
+let pgRecStartedAt = 0;
 
 // Household speaker enrollment & live verification state
 const speakerName = ref('');
@@ -34,6 +50,7 @@ const filteredTraces = computed(() =>
     if (filterMode.value === 'blocked') return t.verdict !== 'OK';
     if (filterMode.value === 'wyoming') return t.protocol === 'wyoming';
     if (filterMode.value === 'voice_support') return t.protocol === 'voice_support';
+    if (filterMode.value === 'openai') return t.protocol === 'openai';
     return true;
   }),
 );
@@ -233,6 +250,187 @@ async function revokeSpeaker(id: string, name: string) {
   }
 }
 
+function revokePgAudioUrl() {
+  if (pgResult.value?.ttsUrl) {
+    URL.revokeObjectURL(pgResult.value.ttsUrl);
+  }
+}
+
+async function startPlaygroundHold() {
+  if (pgState.value !== 'idle' || busyMode.value !== 'idle') return;
+  try {
+    pgState.value = 'recording';
+    pgStatus.value = 'Listening… release to run ASR → SpeakerID → Kokoro TTS.';
+    pgRecStartedAt = performance.now();
+    window.addEventListener('pointerup', onWindowPointerUp, { once: true });
+    window.addEventListener('pointercancel', onWindowPointerUp, { once: true });
+    pgRec = await startMicWavRecording((lvl) => {
+      pgLevel.value = lvl;
+    });
+  } catch (err) {
+    window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerUp);
+    pgState.value = 'idle';
+    pgLevel.value = 0;
+    pgStatus.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function onWindowPointerUp() {
+  window.removeEventListener('pointerup', onWindowPointerUp);
+  window.removeEventListener('pointercancel', onWindowPointerUp);
+  void finishPlaygroundHold();
+}
+
+async function finishPlaygroundHold() {
+  if (!pgRec) {
+    pgState.value = 'idle';
+    return;
+  }
+  const elapsedMs = performance.now() - pgRecStartedAt;
+  const handle = pgRec;
+  pgRec = null;
+  pgLevel.value = 0;
+  try {
+    const wav = await handle.stop();
+    if (elapsedMs < 250) {
+      pgState.value = 'idle';
+      pgStatus.value = 'Hold the button for at least 0.3s while speaking.';
+      return;
+    }
+    await runPlaygroundPipeline(wav, 'playground.wav');
+  } catch (err) {
+    pgState.value = 'idle';
+    pgStatus.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function triggerPlaygroundUpload() {
+  if (pgState.value !== 'idle') return;
+  pgFileInput.value?.click();
+}
+
+async function onPlaygroundFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  await runPlaygroundPipeline(file, file.name || 'sample.wav');
+}
+
+async function runPlaygroundPipeline(wav: Blob, filename: string) {
+  pgState.value = 'running';
+  pgStatus.value = 'Running OpenAI /v1/audio/transcriptions + /v1/audio/speech…';
+  revokePgAudioUrl();
+
+  try {
+    const form = new FormData();
+    form.append('file', wav, filename);
+    form.append('model', 'whisper-1');
+    form.append('response_format', 'verbose_json');
+    if (pgLang.value) {
+      form.append('language', pgLang.value);
+    }
+
+    const t0 = performance.now();
+    const asrRes = await fetch('./v1/audio/transcriptions', {
+      method: 'POST',
+      body: form,
+    });
+    if (!asrRes.ok) {
+      throw new Error(await extractApiError(asrRes));
+    }
+    const tr: VerboseTranscription = await asrRes.json();
+    const stages: StageTiming[] = [...tr.stages];
+    const asrSpanMs = Math.max(tr.total_ms, Math.round(performance.now() - t0));
+
+    const speakText =
+      tr.speaker && !tr.speaker.authorized && tr.speaker.refusal_text
+        ? tr.speaker.refusal_text
+        : tr.text.trim();
+
+    let ttsUrl: string | null = null;
+    let ttsTtfbMs: number | null = null;
+    let totalMs = asrSpanMs;
+
+    if (speakText) {
+      const ttsStart = performance.now();
+      const ttsRes = await fetch('./v1/audio/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'tts-1',
+          input: speakText,
+          voice: pgVoice.value,
+          speed: pgSpeed.value,
+          response_format: 'wav',
+        }),
+      });
+      if (!ttsRes.ok) {
+        throw new Error(await extractApiError(ttsRes));
+      }
+      const ttsBlob = await ttsRes.blob();
+      const measuredTts = Math.round(performance.now() - ttsStart);
+      const headerTts = Number(ttsRes.headers.get('X-TTS-Ms'));
+      const headerTtfb = Number(ttsRes.headers.get('X-TTS-TTFB-Ms'));
+      const ttsDur = Number.isFinite(headerTts) && headerTts > 0 ? headerTts : measuredTts;
+      ttsTtfbMs = Number.isFinite(headerTtfb) && headerTtfb > 0 ? headerTtfb : ttsDur;
+      stages.push({
+        stage: 'TTS',
+        start_ms: asrSpanMs,
+        duration_ms: ttsDur,
+        status: 'ok',
+        detail: `Kokoro (${pgVoice.value}) TTFB=${ttsTtfbMs}ms`,
+      });
+      totalMs = asrSpanMs + ttsDur;
+      ttsUrl = URL.createObjectURL(ttsBlob);
+    }
+
+    pgResult.value = {
+      transcript: tr.text,
+      durationSec: tr.duration,
+      speaker: tr.speaker ?? null,
+      ttsUrl,
+      ttsTtfbMs,
+      stages,
+      totalMs,
+      waveform: tr.waveform,
+    };
+    pgStatus.value = '';
+    if (ttsUrl) {
+      window.setTimeout(() => {
+        void pgAudioEl.value?.play().catch(() => {});
+      }, 40);
+    }
+    void refreshMeta();
+  } catch (err) {
+    pgResult.value = {
+      transcript: '',
+      durationSec: 0,
+      speaker: null,
+      ttsUrl: null,
+      ttsTtfbMs: null,
+      stages: [],
+      totalMs: 0,
+      waveform: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+    pgStatus.value = '';
+  } finally {
+    pgState.value = 'idle';
+  }
+}
+
+async function extractApiError(res: Response): Promise<string> {
+  const txt = await res.text();
+  try {
+    const parsed = JSON.parse(txt);
+    return parsed?.error?.message || txt || `HTTP ${res.status}`;
+  } catch {
+    return txt || `HTTP ${res.status}`;
+  }
+}
+
 function barStyle(startMs: number, durMs: number, totalMs: number) {
   const span = Math.max(totalMs, 1);
   const left = Math.min(95, (startMs / span) * 100);
@@ -253,6 +451,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
   if (recTimer !== null) window.clearTimeout(recTimer);
+  window.removeEventListener('pointerup', onWindowPointerUp);
+  window.removeEventListener('pointercancel', onWindowPointerUp);
+  revokePgAudioUrl();
   ws?.close();
 });
 </script>
@@ -267,13 +468,15 @@ onBeforeUnmount(() => {
           <div class="brand-sub">
             Wyoming :{{ status?.wyoming_port ?? 10400 }} · HA 2026.12 Voice Support :{{
               status?.voice_support_port ?? 10900
-            }}
+            }} · OpenAI Audio API :{{ status?.hud_port ?? 8090 }}/v1
           </div>
         </div>
       </div>
 
       <div v-if="status" class="pills">
         <span class="pill">v<b>{{ status.version }}</b></span>
+        <span class="pill">ASR <b>{{ status.asr_profile.toUpperCase() }}</b></span>
+        <span class="pill">Grace <b>{{ (status.no_speech_grace_ms / 1000).toFixed(1) }}s</b></span>
         <span
           class="pill"
           :class="{ 'rss-ok': status.rss_mb != null && status.rss_mb < 200 }"
@@ -300,40 +503,181 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="layout">
-      <section class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">Live Utterance Waveform &amp; Millisecond Waterfall</h2>
-          <div class="filter-bar">
-            <button
-              class="chip"
-              :class="{ active: filterMode === 'all' }"
-              @click="filterMode = 'all'"
-            >
-              All ({{ traces.length }})
-            </button>
-            <button
-              class="chip"
-              :class="{ active: filterMode === 'blocked' }"
-              @click="filterMode = 'blocked'"
-            >
-              Blocked
-            </button>
-            <button
-              class="chip"
-              :class="{ active: filterMode === 'wyoming' }"
-              @click="filterMode = 'wyoming'"
-            >
-              Wyoming
-            </button>
-            <button
-              class="chip"
-              :class="{ active: filterMode === 'voice_support' }"
-              @click="filterMode = 'voice_support'"
-            >
-              Voice Support
-            </button>
+      <div>
+        <section class="panel playground-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Quick Voice Playground (Zero-HA · OpenAI /v1/audio/*)</h2>
+            <span class="pg-api-hint">
+              Drop-in URL: <code>/v1</code>
+            </span>
           </div>
-        </div>
+
+          <div class="pg-controls">
+            <button
+              class="btn hold-talk"
+              :class="{ recording: pgState === 'recording' }"
+              :disabled="pgState === 'running' || busyMode !== 'idle'"
+              @pointerdown.prevent="startPlaygroundHold"
+            >
+              {{
+                pgState === 'recording'
+                  ? 'Release to Run…'
+                  : pgState === 'running'
+                    ? 'Processing…'
+                    : 'Hold to Talk'
+              }}
+            </button>
+            <button
+              class="btn"
+              :disabled="pgState !== 'idle'"
+              @click="triggerPlaygroundUpload"
+            >
+              Upload WAV
+            </button>
+            <select v-model="pgVoice" class="pg-select" aria-label="Kokoro voice">
+              <option value="alloy">Voice: Auto (EN Heart / ZH Xiaobei)</option>
+              <option value="kokoro-en-heart">EN · af_heart</option>
+              <option value="kokoro-en-bella">EN · af_bella</option>
+              <option value="kokoro-en-adam">EN · am_adam</option>
+              <option value="kokoro-zh-xiaobei">ZH · zf_xiaobei</option>
+              <option value="kokoro-zh-xiaoxiao">ZH · zf_xiaoxiao</option>
+              <option value="kokoro-zh-yunjian">ZH · zm_yunjian</option>
+            </select>
+            <select v-model="pgLang" class="pg-select" aria-label="ASR language">
+              <option value="">Lang: Auto</option>
+              <option value="en">EN</option>
+              <option value="zh">ZH</option>
+            </select>
+            <select v-model.number="pgSpeed" class="pg-select" aria-label="TTS speed">
+              <option :value="0.85">0.85x</option>
+              <option :value="1.0">1.0x</option>
+              <option :value="1.15">1.15x</option>
+              <option :value="1.25">1.25x</option>
+            </select>
+          </div>
+
+          <input
+            ref="pgFileInput"
+            type="file"
+            accept=".wav,audio/wav,.pcm"
+            style="display: none"
+            @change="onPlaygroundFile"
+          />
+
+          <div class="meter">
+            <div class="meter-fill" :style="{ width: `${Math.round(pgLevel * 100)}%` }" />
+          </div>
+
+          <div v-if="pgStatus" class="feedback">{{ pgStatus }}</div>
+
+          <div
+            v-if="pgResult"
+            class="pg-result"
+            :class="{
+              blocked:
+                !!pgResult.error || (pgResult.speaker != null && !pgResult.speaker.authorized),
+            }"
+          >
+            <div v-if="pgResult.error" class="rejection-banner">
+              {{ pgResult.error }}
+            </div>
+            <template v-else>
+              <div class="pg-result-head">
+                <div>
+                  <span
+                    v-if="pgResult.speaker"
+                    class="badge"
+                    :class="pgResult.speaker.authorized ? 'ok' : 'bad'"
+                  >
+                    {{ pgResult.speaker.name }} · {{ pgResult.speaker.role.toUpperCase() }} ({{
+                      pgResult.speaker.score.toFixed(2)
+                    }})
+                  </span>
+                  <span v-else class="badge opt">NO VOICEPRINTS ENROLLED</span>
+                </div>
+                <span class="meta-dim">
+                  Audio {{ pgResult.durationSec.toFixed(2) }}s · Total
+                  <b>{{ pgResult.totalMs }}ms</b>
+                </span>
+              </div>
+
+              <div class="transcript">
+                {{ pgResult.transcript ? `“${pgResult.transcript}”` : '(No speech detected)' }}
+              </div>
+              <div
+                v-if="pgResult.speaker && !pgResult.speaker.authorized && pgResult.speaker.blocked_reason"
+                class="rejection-banner"
+              >
+                {{ pgResult.speaker.blocked_reason }}
+              </div>
+
+              <audio
+                v-if="pgResult.ttsUrl"
+                ref="pgAudioEl"
+                class="pg-audio"
+                :src="pgResult.ttsUrl"
+                controls
+              />
+
+              <div v-if="pgResult.stages.length" class="wf-rows">
+                <div v-for="(st, idx) in pgResult.stages" :key="idx" class="wf-row">
+                  <span class="wf-label">{{ st.stage }}</span>
+                  <div class="wf-track">
+                    <div
+                      class="wf-bar"
+                      :class="st.stage"
+                      :style="barStyle(st.start_ms, st.duration_ms, pgResult.totalMs)"
+                    />
+                  </div>
+                  <span class="wf-ms">{{ st.duration_ms }}ms</span>
+                  <span v-if="st.detail" class="wf-detail">{{ st.detail }}</span>
+                </div>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Live Utterance Waveform &amp; Millisecond Waterfall</h2>
+            <div class="filter-bar">
+              <button
+                class="chip"
+                :class="{ active: filterMode === 'all' }"
+                @click="filterMode = 'all'"
+              >
+                All ({{ traces.length }})
+              </button>
+              <button
+                class="chip"
+                :class="{ active: filterMode === 'blocked' }"
+                @click="filterMode = 'blocked'"
+              >
+                Blocked
+              </button>
+              <button
+                class="chip"
+                :class="{ active: filterMode === 'wyoming' }"
+                @click="filterMode = 'wyoming'"
+              >
+                Wyoming
+              </button>
+              <button
+                class="chip"
+                :class="{ active: filterMode === 'voice_support' }"
+                @click="filterMode = 'voice_support'"
+              >
+                Voice Support
+              </button>
+              <button
+                class="chip"
+                :class="{ active: filterMode === 'openai' }"
+                @click="filterMode = 'openai'"
+              >
+                OpenAI
+              </button>
+            </div>
+          </div>
 
         <div class="legend">
           <span><i style="background: var(--stage-wake)" />WakeVerify</span>
@@ -345,7 +689,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="!filteredTraces.length" class="empty-hint">
-          Waiting for voice interactions on Wyoming :10400 or HA Voice Support :10900…
+          Waiting for voice interactions on Wyoming :10400, HA Voice Support :10900, or OpenAI /v1/audio/*…
         </div>
 
         <div v-else class="trace-list">
@@ -417,7 +761,8 @@ onBeforeUnmount(() => {
             </div>
           </article>
         </div>
-      </section>
+        </section>
+      </div>
 
       <aside>
         <section class="panel">

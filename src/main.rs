@@ -12,10 +12,11 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use wyoming_one::audio::read_wav_16k_mono;
-use wyoming_one::config::{Config, VERSION};
+use wyoming_one::config::{AsrProfile, Config, VERSION};
 use wyoming_one::hud::{self, HudState};
 use wyoming_one::onnx::models::{
-    audit_models, pull_clean_room_models, pull_turn_model, scan_prohibited_models,
+    audit_models_for_profile, pull_clean_room_models_for_profile, pull_turn_model,
+    scan_prohibited_models,
 };
 use wyoming_one::onnx::OnnxPool;
 use wyoming_one::speaker::{SpeakerRole, SpeakerStore};
@@ -27,8 +28,15 @@ use wyoming_one::wyoming::{self, WyomingState};
 
 fn main() -> ExitCode {
     init_tracing();
-    let args: Vec<String> = env::args().skip(1).collect();
-    let config = Config::from_env();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let mut config = Config::from_env();
+    let args = match parse_global_flags(&raw_args, &mut config) {
+        Ok(rest) => rest,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
 
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") | Some("help") => {
@@ -48,6 +56,62 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Extracts shared CLI flags (`--asr-profile`, `--no-speech-grace-ms`, `--pause-seconds`) before
+/// dispatching subcommands, accepting flags either before or after the subcommand name.
+fn parse_global_flags(raw_args: &[String], config: &mut Config) -> Result<Vec<String>, String> {
+    let mut rest = Vec::with_capacity(raw_args.len());
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--asr-profile=") {
+            config.asr_profile = AsrProfile::from_str(val)?;
+            i += 1;
+        } else if arg == "--asr-profile" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or("missing value for --asr-profile (whisper|sensevoice|parakeet)")?;
+            config.asr_profile = AsrProfile::from_str(val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--no-speech-grace-ms=") {
+            config.no_speech_grace_ms = parse_u64_flag("--no-speech-grace-ms", val)?.min(5_000);
+            i += 1;
+        } else if arg == "--no-speech-grace-ms" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or("missing value for --no-speech-grace-ms")?;
+            config.no_speech_grace_ms = parse_u64_flag("--no-speech-grace-ms", val)?.min(5_000);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--pause-seconds=") {
+            config.no_speech_grace_ms = parse_pause_seconds_flag(val)?;
+            i += 1;
+        } else if arg == "--pause-seconds" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or("missing value for --pause-seconds")?;
+            config.no_speech_grace_ms = parse_pause_seconds_flag(val)?;
+            i += 2;
+        } else {
+            rest.push(raw_args[i].clone());
+            i += 1;
+        }
+    }
+    Ok(rest)
+}
+
+fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid integer '{raw}' for {flag}"))
+}
+
+fn parse_pause_seconds_flag(raw: &str) -> Result<u64, String> {
+    let secs = raw
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid seconds '{raw}' for --pause-seconds"))?;
+    Ok((secs.clamp(0.0, 5.0) * 1000.0).round() as u64)
 }
 
 fn init_tracing() {
@@ -115,18 +179,20 @@ fn run_serve(config: Config) -> ExitCode {
             }
         };
 
-        let models = audit_models(&config.models_dir);
+        let models = audit_models_for_profile(&config.models_dir, config.asr_profile);
         let req_ready = models.iter().filter(|m| !m.optional && m.present).count();
         let req_total = models.iter().filter(|m| !m.optional).count();
         info!(
             version = VERSION,
+            asr_profile = %config.asr_profile,
+            no_speech_grace_ms = config.no_speech_grace_ms,
             models_ready = req_ready,
             models_total = req_total,
             semantic_turn = turn.is_enabled(),
             semantic_turn_onnx = turn.has_onnx_model(),
             speakers = speakers.list().len(),
             keep_warm = config.keep_warm,
-            "wyoming-one starting (Wyoming :{}, HA Voice Support :{}, HUD :{})",
+            "wyoming-one starting (Wyoming :{}, HA Voice Support :{}, HUD + OpenAI API :{})",
             config.wyoming_port,
             config.voice_support_port,
             config.hud_port
@@ -185,10 +251,11 @@ async fn shutdown_signal() {
 fn run_pull_models(config: &Config, args: &[String]) -> ExitCode {
     let with_turn = args.iter().any(|a| a == "--with-turn");
     println!(
-        "Pulling Clean-Room (Apache-2.0 / MIT) ONNX models into {} ...",
+        "Pulling Clean-Room ONNX models (asr_profile={}) into {} ...",
+        config.asr_profile,
         config.models_dir.display()
     );
-    if let Err(err) = pull_clean_room_models(&config.models_dir) {
+    if let Err(err) = pull_clean_room_models_for_profile(&config.models_dir, config.asr_profile) {
         eprintln!("error: failed to download models: {err}");
         return ExitCode::FAILURE;
     }
@@ -311,8 +378,12 @@ fn run_doctor(config: &Config) -> ExitCode {
     println!("  Models dir        : {}", config.models_dir.display());
     println!("  Data dir          : {}", config.data_dir.display());
     println!(
-        "  Ports             : Wyoming :{} | Voice Support :{} | HUD :{}",
+        "  Ports             : Wyoming :{} | Voice Support :{} | HUD & OpenAI /v1 :{}",
         config.wyoming_port, config.voice_support_port, config.hud_port
+    );
+    println!(
+        "  ASR profile       : {} | No-speech grace: {}ms",
+        config.asr_profile, config.no_speech_grace_ms
     );
     println!(
         "  SemanticTurn      : {} (threshold={:.2}, grace={}ms)",
@@ -329,8 +400,8 @@ fn run_doctor(config: &Config) -> ExitCode {
     }
 
     let mut ok = true;
-    println!("\nClean-Room ONNX Models (Apache-2.0 / MIT only):");
-    for item in audit_models(&config.models_dir) {
+    println!("\nClean-Room ONNX Models (non-NC-ND commercial-friendly weights only):");
+    for item in audit_models_for_profile(&config.models_dir, config.asr_profile) {
         let status = if item.present {
             "OK"
         } else if item.optional {
@@ -400,14 +471,26 @@ fn print_help(config: &Config) {
     println!();
     println!("COMMANDS:");
     println!(
-        "  serve       Start Wyoming (:{}), HA Voice Support (:{}) & HUD (:{})",
+        "  serve       Start Wyoming (:{}), HA Voice Support (:{}) & HUD / OpenAI Audio API (:{})",
         config.wyoming_port, config.voice_support_port, config.hud_port
     );
-    println!("  pull-models Download Clean-Room (Apache-2.0 / MIT) models (--with-turn for openturn-zh-onnx)");
+    println!("  pull-models Download Clean-Room models (--with-turn for openturn-zh-onnx)");
     println!("  enroll      Enroll, list, or revoke local household voiceprint profiles");
     println!(
         "  doctor      Audit Clean-Room ONNX weights, voiceprint store & Home Assistant endpoint"
     );
     println!("  --help      Print help information");
     println!("  --version   Print version information");
+    println!();
+    println!("OPTIONS:");
+    println!(
+        "  --asr-profile <whisper|sensevoice|parakeet>  Select ASR backend (current: {})",
+        config.asr_profile
+    );
+    println!(
+        "  --no-speech-grace-ms <0..5000>               Post-wake wait before stt-vad-waiting (default: 1500)"
+    );
+    println!(
+        "  --pause-seconds <0..5.0>                     Alias for --no-speech-grace-ms in seconds"
+    );
 }
