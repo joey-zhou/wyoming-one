@@ -433,7 +433,7 @@ pub fn resolve_vad_model(models_dir: &Path) -> Option<PathBuf> {
 }
 
 /// Inspects `models_dir/turn` for optional Clean-Room semantic turn-taking ONNX model
-/// (`joey-zhou/openturn-zh-onnx`, Apache-2.0).
+/// (`zzq980308/openturn-zh-onnx`, Apache-2.0).
 pub fn resolve_turn_model(models_dir: &Path) -> Option<PathBuf> {
     let dir = models_dir.join("turn");
     find_file(&dir, &["model.int8.onnx", "model.onnx"]).or_else(|| {

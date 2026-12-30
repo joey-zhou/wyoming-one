@@ -94,7 +94,7 @@ flowchart LR
 - [x] **家庭声纹角色门禁**：本地比对已录入声纹（`Admin` / `Member` / `Child` / `Guest`），在意图进入 Home Assistant 前自动拦截访客/儿童触发开锁、撤防等敏感动作。
 - [x] **Quick Voice Playground 与毫秒瀑布台（`:8090`）**：通过 `rust-embed` 内嵌 Vue 3 调试台（兼容 HA Ingress），支持浏览器零 HA 按住说话一键体验 ASR 转写 + 声纹角色判定 + Kokoro 合成回放 + 毫秒瀑布图，并支持一键录声纹。
 - [x] **Clean-Room 许可洁净**：严格选用允许商用的开源权重（`Whisper int8` MIT、`Kokoro-82M` Apache-2.0、`NeMo TitaNet` Apache-2.0、`Silero VAD` MIT、`SenseVoice-Small` FunASR-1.1/Apache-2.0 导出、`Parakeet-TDT-0.6B-v3` CC-BY-4.0），零 `CC-BY-NC-ND`（`ST-CMDS`/`RAMC`）污染。
-- [x] **语义判停扩展**：基于纯 Rust `tract-onnx` 挂接 Apache-2.0 语义判停模型 `joey-zhou/openturn-zh-onnx`（带停顿宽限续等与韵律回退），解决说话中途停顿被提前打断的痛点。
+- [x] **语义判停扩展**：基于纯 Rust `tract-onnx` 挂接 Apache-2.0 语义判停模型 `zzq980308/openturn-zh-onnx`（带停顿宽限续等与韵律回退），解决说话中途停顿被提前打断的痛点。
 - [x] **一键 Home Assistant Add-on 与多架构镜像**：提供标准 Add-on 仓库清单（`amd64` + `aarch64`，内置侧边栏 Ingress）及开箱即用的 GHCR `linux/amd64` / `linux/arm64` 镜像，完美适配树莓派 5、Intel N100 与家用 NAS。
 
 ---

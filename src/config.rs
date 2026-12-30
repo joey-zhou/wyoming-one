@@ -78,7 +78,7 @@ pub struct Config {
     pub no_speech_grace_ms: u64,
     /// Maximum audio duration (ms) buffered per HA 2026.12 Voice Support `/run` session.
     pub max_run_ms: u64,
-    /// Optional semantic end-of-turn extension (`joey-zhou/openturn-zh-onnx`, Apache-2.0).
+    /// Optional semantic end-of-turn extension (`zzq980308/openturn-zh-onnx`, Apache-2.0).
     pub semantic_turn_enabled: bool,
     /// Completion probability threshold above which a pause ends the user's turn.
     pub semantic_turn_threshold: f32,
@@ -123,7 +123,7 @@ impl Default for Config {
             semantic_turn_enabled: true,
             semantic_turn_threshold: 0.55,
             semantic_turn_grace_ms: 1_200,
-            semantic_turn_repo: "joey-zhou/openturn-zh-onnx".to_string(),
+            semantic_turn_repo: "zzq980308/openturn-zh-onnx".to_string(),
             wake_words: vec![
                 WakeWordSpec {
                     id: "okay_nabu".to_string(),

@@ -72,7 +72,7 @@ enum LoadedTurnOnnx {
     },
 }
 
-/// Optional Clean-Room semantic end-of-turn detector targeting `joey-zhou/openturn-zh-onnx`
+/// Optional Clean-Room semantic end-of-turn detector targeting `zzq980308/openturn-zh-onnx`
 /// (Apache-2.0) via pure-Rust `tract-onnx`, avoiding premature VAD cutoffs during mid-utterance pauses.
 pub struct SemanticTurnDetector {
     enabled: bool,

@@ -20,5 +20,5 @@ Single-binary Rust CPU ONNX voice engine unifying **Wyoming (`:10400`)**, **Home
 - `speaker_threshold`: Cosine similarity threshold (`0.1`–`0.99`, default `0.62`) for household voiceprint identification.
 - `onnx_threads`: CPU threads allocated per ONNX session (recommended `2` on Raspberry Pi 5 / N100).
 - `keep_warm`: Keep all ONNX sessions resident simultaneously (`false` by default to keep steady-state RAM well under 200 MB).
-- `semantic_turn`: Hold mid-sentence hesitation pauses before firing `stt-vad-end` (supports `joey-zhou/openturn-zh-onnx` placed in `/data/models/turn`).
+- `semantic_turn`: Hold mid-sentence hesitation pauses before firing `stt-vad-end` (supports `zzq980308/openturn-zh-onnx` placed in `/data/models/turn`).
 - `restricted_keywords`: Comma-separated phrases blocked for `Child` and `Guest` speakers (e.g. door locks, alarm disarming).

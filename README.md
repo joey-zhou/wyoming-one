@@ -94,7 +94,7 @@ For wire protocol specs, bounded CPU ONNX thread-pool design, clean-room model l
 - [x] **Household Speaker Policy Gate**: Matches incoming speech against locally enrolled voiceprints (`Admin`, `Member`, `Child`, `Guest`) and suppresses restricted commands from guests or children before Home Assistant executes intents.
 - [x] **Quick Voice Playground & Waterfall HUD (`:8090`)**: Embedded Vue 3 console (`rust-embed`, HA Ingress compatible) with zero-HA hold-to-talk testing (ASR → SpeakerID → Kokoro playback → ms waterfall), real-time SVG waveforms, rejection tags, and 1-click browser microphone voiceprint enrollment.
 - [x] **Clean-Room Open Licensing**: Commercial-friendly weights only (`Whisper int8` MIT, `Kokoro-82M` Apache-2.0, `NeMo TitaNet` Apache-2.0, `Silero VAD` MIT, `SenseVoice-Small` FunASR-1.1/Apache-2.0 export, `Parakeet-TDT-0.6B-v3` CC-BY-4.0) — strictly zero `CC-BY-NC-ND` (`ST-CMDS`/`RAMC`) weights.
-- [x] **Semantic Turn-Taking Extension**: Pure-Rust `tract-onnx` plug-in for Apache-2.0 `joey-zhou/openturn-zh-onnx` (with bounded grace hold and prosodic fallback) to prevent premature cutoffs when speakers pause mid-sentence.
+- [x] **Semantic Turn-Taking Extension**: Pure-Rust `tract-onnx` plug-in for Apache-2.0 `zzq980308/openturn-zh-onnx` (with bounded grace hold and prosodic fallback) to prevent premature cutoffs when speakers pause mid-sentence.
 - [x] **1-Click Home Assistant Add-on & Multi-Arch GHCR**: Official Add-on manifest (`amd64` + `aarch64` with Sidebar Ingress) plus prebuilt `linux/amd64` & `linux/arm64` containers for Raspberry Pi 5, Intel N100, and home NAS boxes.
 
 ---

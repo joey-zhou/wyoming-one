@@ -31,7 +31,7 @@ During each utterance:
 
 ### 2.3 Semantic Turn-Taking Extension (Planned v0.2)
 
-To prevent premature cutoffs when users pause mid-command, v0.2 integrates an optional Apache-2.0 semantic end-of-turn ONNX model (`joey-zhou/openturn-zh-onnx`) alongside the rolling-buffer Voice Support verification stage.
+To prevent premature cutoffs when users pause mid-command, v0.2 integrates an optional Apache-2.0 semantic end-of-turn ONNX model (`zzq980308/openturn-zh-onnx`) alongside the rolling-buffer Voice Support verification stage.
 
 ---
 
