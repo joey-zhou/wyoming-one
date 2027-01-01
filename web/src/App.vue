@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type {
+  DiagnosticsResponse,
+  LoudnessMode,
   PlaygroundResult,
   SpeakerMatch,
   SpeakerRole,
@@ -13,6 +15,8 @@ import type {
 import { startMicWavRecording, type MicRecordingHandle } from './utils/wav';
 
 const status = ref<StatusResponse | null>(null);
+const diagnostics = ref<DiagnosticsResponse | null>(null);
+const diagBusy = ref(false);
 const traces = ref<UtteranceTrace[]>([]);
 const speakers = ref<SpeakerSummary[]>([]);
 const wsConnected = ref(false);
@@ -22,6 +26,9 @@ const filterMode = ref<'all' | 'blocked' | 'wyoming' | 'voice_support' | 'openai
 const pgVoice = ref('alloy');
 const pgLang = ref('');
 const pgSpeed = ref(1.0);
+const pgNorm = ref<LoudnessMode>('peak');
+const pgGainDb = ref(0);
+const pgChime = ref(false);
 const pgState = ref<'idle' | 'recording' | 'running'>('idle');
 const pgLevel = ref(0);
 const pgStatus = ref('');
@@ -30,6 +37,23 @@ const pgFileInput = ref<HTMLInputElement | null>(null);
 const pgAudioEl = ref<HTMLAudioElement | null>(null);
 let pgRec: MicRecordingHandle | null = null;
 let pgRecStartedAt = 0;
+
+// Voiceprint Gate Live Simulator state
+const SIM_COMMANDS = [
+  { id: 'lock_zh', label: '打开前门锁', restricted: true, zh: true },
+  { id: 'lock_en', label: 'Unlock front door', restricted: true, zh: false },
+  { id: 'alarm_zh', label: '关闭安防警报', restricted: true, zh: true },
+  { id: 'light_zh', label: '打开客厅灯', restricted: false, zh: true },
+] as const;
+
+const simSource = ref<'simulated' | 'live'>('simulated');
+const simName = ref('Stranger');
+const simRole = ref<SpeakerRole>('guest');
+const simScore = ref(0.31);
+const simCommandId = ref<(typeof SIM_COMMANDS)[number]['id']>('lock_zh');
+const simPlaying = ref(false);
+const simNote = ref('');
+let chimeAudio: HTMLAudioElement | null = null;
 
 // Household speaker enrollment & live verification state
 const speakerName = ref('');
@@ -45,6 +69,111 @@ let recTimer: number | null = null;
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 
+const simThreshold = computed(() => status.value?.speaker_threshold ?? 0.62);
+const simCommand = computed(
+  () => SIM_COMMANDS.find((c) => c.id === simCommandId.value) ?? SIM_COMMANDS[0],
+);
+const simMatched = computed(() => simScore.value >= simThreshold.value);
+const simEffectiveRole = computed<SpeakerRole>(() => (simMatched.value ? simRole.value : 'guest'));
+const simEffectiveName = computed(() => (simMatched.value ? simName.value : 'Guest'));
+const simAllowed = computed(
+  () =>
+    !simCommand.value.restricted ||
+    simEffectiveRole.value === 'admin' ||
+    simEffectiveRole.value === 'member',
+);
+const simRefusalText = computed(() =>
+  simCommand.value.zh
+    ? '抱歉，当前说话人没有执行该受限操作的权限。'
+    : 'Sorry, your voice is not authorized for that restricted action.',
+);
+const diagIssues = computed(
+  () => diagnostics.value?.checks.filter((c) => c.status !== 'ok') ?? [],
+);
+
+function applySimPreset(name: string, role: SpeakerRole, score: number) {
+  simSource.value = 'simulated';
+  simName.value = name;
+  simRole.value = role;
+  simScore.value = score;
+  simNote.value = '';
+}
+
+function onSimSliderInput() {
+  simSource.value = 'simulated';
+  if (simRole.value === 'guest' && simScore.value >= simThreshold.value) {
+    simName.value = 'Dad';
+    simRole.value = 'admin';
+  }
+}
+
+async function previewChime(kind: 'wake' | 'response' | 'error') {
+  try {
+    const url = `./api/chime?kind=${kind}&normalize=${encodeURIComponent(pgNorm.value)}&gain_db=${pgGainDb.value}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(await res.text());
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    chimeAudio?.pause();
+    chimeAudio = new Audio(objUrl);
+    chimeAudio.onended = () => URL.revokeObjectURL(objUrl);
+    await chimeAudio.play();
+  } catch (err) {
+    simNote.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+async function playSimDenial() {
+  if (simPlaying.value) return;
+  simPlaying.value = true;
+  simNote.value = '';
+  try {
+    await previewChime(simAllowed.value ? 'response' : 'error');
+    const text = simAllowed.value
+      ? simCommand.value.zh
+        ? `声纹验证通过，正在执行：${simCommand.value.label}`
+        : `Voice verified. Executing: ${simCommand.value.label}`
+      : simRefusalText.value;
+    const res = await fetch('./v1/audio/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'tts-1',
+        input: text,
+        voice: simCommand.value.zh ? 'kokoro-zh-xiaobei' : 'kokoro-en-heart',
+        normalize: pgNorm.value,
+        target_dbfs: pgNorm.value === 'rms' ? -16.0 : -1.5,
+        gain_db: pgGainDb.value,
+        response_format: 'wav',
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(await extractApiError(res));
+    }
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const audio = new Audio(objUrl);
+    audio.onended = () => URL.revokeObjectURL(objUrl);
+    await audio.play();
+  } catch (err) {
+    simNote.value = `TTS preview unavailable: ${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    simPlaying.value = false;
+  }
+}
+
+async function refreshDiagnostics() {
+  diagBusy.value = true;
+  try {
+    const res = await fetch('./api/diagnostics');
+    if (res.ok) diagnostics.value = await res.json();
+  } catch {
+    // Preserve last diagnostics snapshot during reconnect.
+  } finally {
+    diagBusy.value = false;
+  }
+}
+
 const filteredTraces = computed(() =>
   traces.value.filter((t) => {
     if (filterMode.value === 'blocked') return t.verdict !== 'OK';
@@ -57,9 +186,14 @@ const filteredTraces = computed(() =>
 
 async function refreshMeta() {
   try {
-    const [stRes, spkRes] = await Promise.all([fetch('./api/status'), fetch('./api/speakers')]);
+    const [stRes, spkRes, diagRes] = await Promise.all([
+      fetch('./api/status'),
+      fetch('./api/speakers'),
+      fetch('./api/diagnostics'),
+    ]);
     if (stRes.ok) status.value = await stRes.json();
     if (spkRes.ok) speakers.value = await spkRes.json();
+    if (diagRes.ok) diagnostics.value = await diagRes.json();
   } catch {
     // Keep last known snapshot during brief reconnects.
   }
@@ -187,6 +321,10 @@ async function finishMicVerify() {
       throw new Error(await res.text());
     }
     const matched: SpeakerMatch = await res.json();
+    simSource.value = 'live';
+    simName.value = matched.speaker_name;
+    simRole.value = matched.role;
+    simScore.value = matched.score;
     const allowed = matched.role === 'admin' || matched.role === 'member';
     setFeedback(
       `Matched: ${matched.speaker_name} (${matched.role}) · cosine=${matched.score.toFixed(3)} (threshold ${matched.threshold})`,
@@ -363,6 +501,10 @@ async function runPlaygroundPipeline(wav: Blob, filename: string) {
           input: speakText,
           voice: pgVoice.value,
           speed: pgSpeed.value,
+          normalize: pgNorm.value,
+          target_dbfs: pgNorm.value === 'rms' ? -16.0 : -1.5,
+          gain_db: pgGainDb.value,
+          chime: pgChime.value,
           response_format: 'wav',
         }),
       });
@@ -396,6 +538,12 @@ async function runPlaygroundPipeline(wav: Blob, filename: string) {
       totalMs,
       waveform: tr.waveform,
     };
+    if (tr.speaker) {
+      simSource.value = 'live';
+      simName.value = tr.speaker.name;
+      simRole.value = tr.speaker.role;
+      simScore.value = tr.speaker.score;
+    }
     pgStatus.value = '';
     if (ttsUrl) {
       window.setTimeout(() => {
@@ -564,6 +712,26 @@ onBeforeUnmount(() => {
             @change="onPlaygroundFile"
           />
 
+          <div class="pg-audio-row">
+            <select v-model="pgNorm" class="pg-select" aria-label="Loudness normalization">
+              <option value="peak">Norm: Peak (-1.5 dBFS)</option>
+              <option value="rms">Norm: RMS (-16 dBFS)</option>
+              <option value="off">Norm: Off</option>
+            </select>
+            <select v-model.number="pgGainDb" class="pg-select" aria-label="Output gain">
+              <option :value="0">Gain: 0 dB</option>
+              <option :value="3">Gain: +3 dB</option>
+              <option :value="6">Gain: +6 dB</option>
+              <option :value="9">Gain: +9 dB</option>
+            </select>
+            <label class="pg-check">
+              <input v-model="pgChime" type="checkbox" />
+              Prepend Chime
+            </label>
+            <button class="btn mini" @click="previewChime('wake')">Test Wake Chime</button>
+            <button class="btn mini" @click="previewChime('response')">Test Reply Chime</button>
+          </div>
+
           <div class="meter">
             <div class="meter-fill" :style="{ width: `${Math.round(pgLevel * 100)}%` }" />
           </div>
@@ -634,6 +802,100 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </template>
+          </div>
+        </section>
+
+        <section class="panel gate-panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Voiceprint Gate Live Simulator (Cosine vs Threshold)</h2>
+            <span class="badge" :class="simSource === 'live' ? 'ok' : 'opt'">
+              {{ simSource === 'live' ? 'LIVE MIC' : 'SIMULATED' }}
+            </span>
+          </div>
+
+          <div class="gate-controls">
+            <button class="chip" @click="applySimPreset('Dad', 'admin', 0.86)">
+              Admin · Dad (0.86)
+            </button>
+            <button class="chip" @click="applySimPreset('Kid', 'child', 0.71)">
+              Child · Kid (0.71)
+            </button>
+            <button class="chip" @click="applySimPreset('Stranger', 'guest', 0.31)">
+              Guest · Stranger (0.31)
+            </button>
+            <select v-model="simCommandId" class="pg-select" aria-label="Test command">
+              <option v-for="cmd in SIM_COMMANDS" :key="cmd.id" :value="cmd.id">
+                {{ cmd.label }} ({{ cmd.restricted ? 'Restricted' : 'Open' }})
+              </option>
+            </select>
+          </div>
+
+          <div class="gate-meter-box">
+            <div class="gate-meter-head">
+              <span>
+                Candidate: <b>{{ simEffectiveName }}</b>
+                <span class="meta-dim"> ({{ simEffectiveRole.toUpperCase() }})</span>
+              </span>
+              <span class="gate-score-num" :class="simMatched ? 'pass' : 'fail'">
+                {{ simScore.toFixed(3) }}
+              </span>
+            </div>
+
+            <div class="gate-track">
+              <div
+                class="gate-fill"
+                :class="simMatched ? 'pass' : 'fail'"
+                :style="{ width: `${Math.round(Math.min(1, Math.max(0, simScore)) * 100)}%` }"
+              />
+              <div
+                class="gate-threshold-line"
+                :style="{ left: `${(simThreshold * 100).toFixed(1)}%` }"
+              >
+                <span class="gate-threshold-tag">TH {{ simThreshold.toFixed(2) }}</span>
+              </div>
+              <div
+                class="gate-thumb"
+                :style="{ left: `${(Math.min(1, Math.max(0, simScore)) * 100).toFixed(1)}%` }"
+              />
+            </div>
+
+            <input
+              v-model.number="simScore"
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              class="gate-slider"
+              aria-label="Simulated cosine similarity score"
+              @input="onSimSliderInput"
+            />
+            <div class="gate-scale">
+              <span>0.00 Stranger</span>
+              <span>Threshold {{ simThreshold.toFixed(2) }}</span>
+              <span>1.00 Exact Match</span>
+            </div>
+          </div>
+
+          <div class="gate-verdict-card" :class="{ blocked: !simAllowed }">
+            <div class="gate-verdict-top">
+              <span class="badge" :class="simAllowed ? 'ok' : 'bad'">
+                {{ simAllowed ? 'ALLOWED' : 'BLOCKED' }}
+              </span>
+              <span class="gate-verdict-title">
+                {{ simAllowed ? `“${simCommand.label}” PERMITTED` : `Speaker: ${simEffectiveName} -> “${simCommand.label}” DENIED` }}
+              </span>
+              <button class="btn mini" :disabled="simPlaying" @click="playSimDenial">
+                {{ simPlaying ? 'Playing…' : simAllowed ? 'Play Confirm' : 'Play Refusal' }}
+              </button>
+            </div>
+            <div class="gate-verdict-sub">
+              {{
+                simAllowed
+                  ? `Score ${simScore.toFixed(2)} ${simMatched ? '>=' : '<'} ${simThreshold.toFixed(2)} · role=${simEffectiveRole.toUpperCase()} passes local policy.`
+                  : `Refusal TTS: “${simRefusalText}” (suppressed before Home Assistant executes intent).`
+              }}
+            </div>
+            <div v-if="simNote" class="diag-hint">{{ simNote }}</div>
           </div>
         </section>
 
@@ -867,6 +1129,62 @@ onBeforeUnmount(() => {
               >
                 {{ m.present ? `${m.total_mb} MB` : m.optional ? 'OPTIONAL' : 'MISSING' }}
               </span>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Pipeline Diagnostics (/api/diagnostics)</h2>
+            <button class="btn mini" :disabled="diagBusy" @click="refreshDiagnostics">
+              {{ diagBusy ? 'Checking…' : 'Self-Check' }}
+            </button>
+          </div>
+
+          <div v-if="diagnostics">
+            <div class="item-row" style="margin-bottom: 8px">
+              <span class="meta-dim">Overall Health · Timeout {{ status?.inference_timeout_secs ?? 30 }}s</span>
+              <span
+                class="badge"
+                :class="
+                  diagnostics.overall_status === 'ok'
+                    ? 'ok'
+                    : diagnostics.overall_status === 'degraded'
+                      ? 'warn'
+                      : 'bad'
+                "
+              >
+                {{ diagnostics.overall_status.toUpperCase() }}
+              </span>
+            </div>
+
+            <div v-for="p in diagnostics.pipelines" :key="p.name" class="item-row">
+              <div class="slot-info">
+                <b class="slot-tag">{{ p.name.toUpperCase() }}</b>
+                <span class="meta-dim">
+                  {{ p.circuit_state.toUpperCase()
+                  }}{{ p.last_error_code ? ` · ${p.last_error_code}` : '' }}
+                </span>
+              </div>
+              <span
+                class="badge"
+                :class="
+                  p.status === 'ready'
+                    ? 'ok'
+                    : p.status === 'degraded'
+                      ? 'warn'
+                      : 'bad'
+                "
+              >
+                {{ p.status.replace('_', ' ').toUpperCase() }}
+              </span>
+            </div>
+
+            <div v-for="chk in diagIssues" :key="chk.id" class="diag-check" :class="chk.status">
+              <div>
+                <b>{{ chk.code }}</b> · {{ chk.message }}
+              </div>
+              <div v-if="chk.hint" class="diag-hint">{{ chk.hint }}</div>
             </div>
           </div>
         </section>

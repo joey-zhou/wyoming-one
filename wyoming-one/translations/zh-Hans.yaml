@@ -32,6 +32,27 @@ configuration:
   default_tts_sid:
     name: 默认 Kokoro 音色编号
     description: Kokoro-82M 说话人编号（3=英文女声 af_heart，11=英文男声 am_adam，45=中文女声 zf_xiaobei）。
+  tts_normalize:
+    name: TTS 响度归一化模式
+    description: peak（默认，保真提升峰值）、rms（更响亮均匀）或 off（关闭）。
+  tts_target_dbfs:
+    name: 目标响度（dBFS）
+    description: 开启归一化时的目标峰值/RMS 电平（默认 -1.5 dBFS）。
+  tts_gain_db:
+    name: 输出音量增益（dB）
+    description: 额外手动增益（-24 至 +24 dB），经软限幅保护防爆音。
+  chime_enabled:
+    name: 播报前导提示音
+    description: 在 Wyoming TTS 语音播报前自动前置播放提示音。
+  chime_wake_wav:
+    name: 自定义唤醒提示音 WAV
+    description: 可选本地 WAV 文件路径，覆盖内置合成的唤醒确认音。
+  chime_response_wav:
+    name: 自定义播报提示音 WAV
+    description: 可选本地 WAV 文件路径，覆盖内置合成的播报前导音。
+  inference_timeout_secs:
+    name: 推理超时熔断（秒）
+    description: 单次 ONNX 推理最大耗时阈值（默认 30 秒），超时自动隔离不拖死连接。
   restricted_keywords:
     name: 受限敏感指令关键词
     description: 逗号分隔的受限操作词表，访客或儿童发声时自动拦截。

@@ -1,12 +1,262 @@
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
 
 /// Standard sample rate expected by Wyoming ASR, Voice Support `:10900`, and ONNX audio frontends.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+/// Valid PCM sample rate bounds accepted from network clients and WAV headers.
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+pub const MAX_SAMPLE_RATE: u32 = 96_000;
 /// 16-bit mono PCM takes 2 bytes per sample.
 pub const PCM16_WIDTH_BYTES: u16 = 2;
 pub const MONO_CHANNELS: u16 = 1;
+/// Below this RMS floor audio is treated as silence to avoid amplifying background hiss.
+pub const SILENCE_RMS_FLOOR: f32 = 0.002;
+const SOFT_CLIP_KNEE: f32 = 0.85;
+
+/// Output loudness normalization strategy applied to TTS speech and chime audio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoudnessMode {
+    Off,
+    #[default]
+    Peak,
+    Rms,
+}
+
+impl LoudnessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Peak => "peak",
+            Self::Rms => "rms",
+        }
+    }
+}
+
+impl fmt::Display for LoudnessMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LoudnessMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Ok(Self::Off),
+            "peak" => Ok(Self::Peak),
+            "rms" => Ok(Self::Rms),
+            other => Err(format!(
+                "invalid loudness mode '{other}', expected one of: off, peak, rms"
+            )),
+        }
+    }
+}
+
+/// Built-in synthesized earcon chime variants for wake confirmation and response cues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChimeKind {
+    Wake,
+    Response,
+    Error,
+}
+
+impl ChimeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wake => "wake",
+            Self::Response => "response",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl FromStr for ChimeKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wake" | "awake" => Ok(Self::Wake),
+            "response" | "done" | "tts" | "prompt" => Ok(Self::Response),
+            "error" | "denied" | "blocked" => Ok(Self::Error),
+            other => Err(format!(
+                "invalid chime kind '{other}', expected one of: wake, response, error"
+            )),
+        }
+    }
+}
+
+/// Quick signal sanity classification used for diagnostics and silent-input short-circuiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioHealth {
+    Ok,
+    Empty,
+    InvalidSampleRate,
+    Silent,
+    Clipped,
+}
+
+/// Returns true when `rate` falls inside the supported PCM range (`8 kHz..=96 kHz`).
+pub const fn is_valid_sample_rate(rate: u32) -> bool {
+    rate >= MIN_SAMPLE_RATE && rate <= MAX_SAMPLE_RATE
+}
+
+/// Classifies sample rate validity, silence, and severe clipping for diagnostic reporting.
+pub fn check_audio_health(samples: &[f32], sample_rate: u32) -> AudioHealth {
+    if !is_valid_sample_rate(sample_rate) {
+        return AudioHealth::InvalidSampleRate;
+    }
+    if samples.is_empty() {
+        return AudioHealth::Empty;
+    }
+    let rms = rms_energy(samples);
+    if rms < SILENCE_RMS_FLOOR {
+        return AudioHealth::Silent;
+    }
+    let clipped = samples.iter().filter(|&&s| s.abs() >= 0.995).count();
+    if clipped * 20 >= samples.len() {
+        return AudioHealth::Clipped;
+    }
+    AudioHealth::Ok
+}
+
+/// Smooth soft-clipper keeping small signals linear and gently saturating peaks inside `(-1, 1)`.
+pub fn soft_clip(x: f32) -> f32 {
+    let abs = x.abs();
+    if abs <= SOFT_CLIP_KNEE {
+        return x;
+    }
+    let headroom = 1.0 - SOFT_CLIP_KNEE;
+    let excess = (abs - SOFT_CLIP_KNEE) / headroom;
+    (x.signum() * (SOFT_CLIP_KNEE + headroom * excess.tanh())).clamp(-1.0, 1.0)
+}
+
+/// Applies peak or RMS loudness normalization plus optional manual gain (dB) and soft-clipping.
+/// Near-silent buffers skip automatic boost so background noise is never amplified.
+pub fn normalize_loudness(
+    samples: &[f32],
+    mode: LoudnessMode,
+    target_dbfs: f32,
+    gain_db: f32,
+    max_gain_db: f32,
+) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    if mode == LoudnessMode::Off && gain_db.abs() < 1e-3 {
+        return samples.to_vec();
+    }
+
+    let target_lin = db_to_linear(target_dbfs.clamp(-36.0, -0.1));
+    let max_auto_lin = db_to_linear(max_gain_db.clamp(0.0, 30.0));
+    let auto_gain = match mode {
+        LoudnessMode::Off => 1.0,
+        LoudnessMode::Peak => {
+            let peak = samples.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+            if peak < SILENCE_RMS_FLOOR {
+                1.0
+            } else {
+                (target_lin / peak).clamp(0.1, max_auto_lin)
+            }
+        }
+        LoudnessMode::Rms => {
+            let rms = rms_energy(samples);
+            if rms < SILENCE_RMS_FLOOR {
+                1.0
+            } else {
+                (target_lin / rms).clamp(0.1, max_auto_lin)
+            }
+        }
+    };
+
+    let manual_gain = db_to_linear(gain_db.clamp(-24.0, 24.0));
+    let total_gain = auto_gain * manual_gain;
+    samples.iter().map(|&s| soft_clip(s * total_gain)).collect()
+}
+
+/// Normalizes little-endian PCM16 mono bytes using the same soft-clipping loudness pipeline.
+pub fn normalize_pcm16_le(
+    pcm16_le: &[u8],
+    mode: LoudnessMode,
+    target_dbfs: f32,
+    gain_db: f32,
+    max_gain_db: f32,
+) -> Vec<u8> {
+    if pcm16_le.is_empty() || (mode == LoudnessMode::Off && gain_db.abs() < 1e-3) {
+        return pcm16_le.to_vec();
+    }
+    let samples = pcm16_le_bytes_to_f32(pcm16_le);
+    let out = normalize_loudness(&samples, mode, target_dbfs, gain_db, max_gain_db);
+    f32_to_pcm16_le_bytes(&out)
+}
+
+fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+/// Synthesizes a click-free stereo-neutral mono earcon chime at `sample_rate`.
+pub fn synthesize_chime(kind: ChimeKind, sample_rate: u32) -> Vec<f32> {
+    let sr = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
+    let tones: &[(f32, u64, f32)] = match kind {
+        // Gentle rising fifth (C5 -> G5) for wake confirmation.
+        ChimeKind::Wake => &[(523.25, 65, 0.30), (0.0, 18, 0.0), (783.99, 95, 0.34)],
+        // Subtle prompt cue (D5 -> A5) before TTS playback.
+        ChimeKind::Response => &[(587.33, 55, 0.24), (0.0, 15, 0.0), (880.0, 75, 0.26)],
+        // Descending alert (F4 -> C4) for denied commands or pipeline errors.
+        ChimeKind::Error => &[(349.23, 85, 0.32), (0.0, 25, 0.0), (261.63, 120, 0.30)],
+    };
+
+    let mut out = Vec::new();
+    for &(freq, dur_ms, amp) in tones {
+        let n = ((sr as u64) * dur_ms / 1000) as usize;
+        if freq <= 0.0 || n == 0 {
+            out.resize(out.len() + n, 0.0);
+            continue;
+        }
+        // Apply 8ms cosine fade-in/fade-out envelope so tone boundaries never click.
+        let fade = ((sr as usize) * 8 / 1000).max(1).min(n / 2);
+        for i in 0..n {
+            let phase = 2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32);
+            let env = if i < fade {
+                0.5 * (1.0 - (std::f32::consts::PI * i as f32 / fade as f32).cos())
+            } else if i >= n - fade {
+                let rem = n - 1 - i;
+                0.5 * (1.0 - (std::f32::consts::PI * rem as f32 / fade as f32).cos())
+            } else {
+                1.0
+            };
+            out.push((phase.sin() * amp * env).clamp(-1.0, 1.0));
+        }
+    }
+    out
+}
+
+/// Loads a custom WAV chime (resampled to `target_rate`) or synthesizes the built-in chime,
+/// then applies loudness normalization and soft clipping so earcons stay audible without clipping.
+pub fn load_chime_pcm16(
+    custom_path: Option<&Path>,
+    kind: ChimeKind,
+    target_rate: u32,
+    mode: LoudnessMode,
+    target_dbfs: f32,
+    gain_db: f32,
+) -> Result<Vec<u8>, String> {
+    let raw = if let Some(path) = custom_path {
+        read_wav_mono(path, target_rate)
+            .map_err(|e| format!("failed to load custom chime '{}': {e}", path.display()))?
+    } else {
+        synthesize_chime(kind, target_rate)
+    };
+    let leveled = normalize_loudness(&raw, mode, target_dbfs, gain_db, 18.0);
+    Ok(f32_to_pcm16_le_bytes(&leveled))
+}
 
 /// Converts little-endian signed 16-bit PCM bytes into normalized `[-1.0, 1.0]` f32 samples.
 /// Trailing odd bytes (if a stream split mid-sample) are safely ignored.
@@ -132,15 +382,25 @@ pub fn waveform_peaks(samples: &[f32], bins: usize) -> Vec<f32> {
     peaks
 }
 
-/// Reads an uncompressed PCM16 or IEEE float32 WAV file and returns 16 kHz mono f32 samples.
-pub fn read_wav_16k_mono(path: &Path) -> io::Result<Vec<f32>> {
+/// Reads an uncompressed PCM16 or IEEE float32 WAV file and returns mono f32 samples at `dst_rate`.
+pub fn read_wav_mono(path: &Path, dst_rate: u32) -> io::Result<Vec<f32>> {
     let mut data = Vec::new();
     File::open(path)?.read_to_end(&mut data)?;
-    decode_wav_bytes_to_16k_mono(&data)
+    decode_wav_bytes_to_mono(&data, dst_rate)
+}
+
+/// Reads an uncompressed PCM16 or IEEE float32 WAV file and returns 16 kHz mono f32 samples.
+pub fn read_wav_16k_mono(path: &Path) -> io::Result<Vec<f32>> {
+    read_wav_mono(path, TARGET_SAMPLE_RATE)
 }
 
 /// Decodes an in-memory RIFF/WAVE payload into 16 kHz mono f32 samples.
 pub fn decode_wav_bytes_to_16k_mono(data: &[u8]) -> io::Result<Vec<f32>> {
+    decode_wav_bytes_to_mono(data, TARGET_SAMPLE_RATE)
+}
+
+/// Decodes an in-memory RIFF/WAVE payload into mono f32 samples resampled to `dst_rate`.
+pub fn decode_wav_bytes_to_mono(data: &[u8], dst_rate: u32) -> io::Result<Vec<f32>> {
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -182,6 +442,13 @@ pub fn decode_wav_bytes_to_16k_mono(data: &[u8]) -> io::Result<Vec<f32>> {
         cursor = end + (chunk_size & 1);
     }
 
+    if !is_valid_sample_rate(sample_rate) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported WAV sample rate {sample_rate} Hz"),
+        ));
+    }
+
     let raw = pcm_data
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV file missing data chunk"))?;
 
@@ -199,7 +466,7 @@ pub fn decode_wav_bytes_to_16k_mono(data: &[u8]) -> io::Result<Vec<f32>> {
         }
     };
     let mono = to_mono(&samples, channels);
-    Ok(resample_linear(&mono, sample_rate, TARGET_SAMPLE_RATE))
+    Ok(resample_linear(&mono, sample_rate, dst_rate))
 }
 
 /// Encodes mono 16-bit PCM bytes into a standard RIFF/WAVE container.
@@ -261,5 +528,57 @@ mod tests {
         let resampled = decode_wav_bytes_to_16k_mono(&wav).expect("decode wav");
         assert_eq!(resampled.len(), 1600);
         assert!(rms_energy(&resampled) > 0.2);
+
+        // Verify peak/RMS loudness normalization boosts quiet audio without amplifying silence.
+        let quiet: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.1).sin() * 0.08).collect();
+        let peak_norm = normalize_loudness(&quiet, LoudnessMode::Peak, -1.5, 0.0, 18.0);
+        let max_peak = peak_norm.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+        assert!(max_peak > 0.5 && max_peak < 1.0);
+
+        let rms_norm = normalize_loudness(&quiet, LoudnessMode::Rms, -14.0, 3.0, 18.0);
+        assert!(rms_energy(&rms_norm) > rms_energy(&quiet) * 2.0);
+        assert!(rms_norm.iter().all(|&s| s.abs() < 1.0));
+
+        let silent = vec![0.0005_f32; 800];
+        let silent_out = normalize_loudness(&silent, LoudnessMode::Rms, -14.0, 0.0, 18.0);
+        assert!((rms_energy(&silent_out) - rms_energy(&silent)).abs() < 1e-5);
+        assert_eq!(check_audio_health(&silent, 16_000), AudioHealth::Silent);
+        assert_eq!(
+            check_audio_health(&quiet, 0),
+            AudioHealth::InvalidSampleRate
+        );
+
+        // Verify soft clipper keeps extreme overs bounded while staying linear below knee.
+        assert!((soft_clip(0.5) - 0.5).abs() < 1e-6);
+        assert!(soft_clip(1.0) > 0.95 && soft_clip(1.0) < 1.0);
+        assert!(soft_clip(8.0) > 0.99 && soft_clip(8.0) <= 1.0);
+        assert!(soft_clip(-8.0) < -0.99 && soft_clip(-8.0) >= -1.0);
+
+        // Verify synthesized chime and custom WAV chime resampling to 24 kHz.
+        let wake_pcm =
+            load_chime_pcm16(None, ChimeKind::Wake, 24_000, LoudnessMode::Peak, -3.0, 0.0)
+                .expect("synth wake chime");
+        assert!(wake_pcm.len() > 2400);
+        assert_eq!(
+            check_audio_health(&pcm16_le_bytes_to_f32(&wake_pcm), 24_000),
+            AudioHealth::Ok
+        );
+
+        let chime_path = std::env::temp_dir().join(format!(
+            "wyoming-one-chime-{}.wav",
+            crate::speaker::now_unix_ms()
+        ));
+        std::fs::write(&chime_path, &wav).expect("write chime wav");
+        let custom_pcm = load_chime_pcm16(
+            Some(&chime_path),
+            ChimeKind::Response,
+            24_000,
+            LoudnessMode::Peak,
+            -2.0,
+            0.0,
+        )
+        .expect("load custom chime");
+        assert_eq!(custom_pcm.len(), tone_24k.len() * 2);
+        let _ = std::fs::remove_file(&chime_path);
     }
 }

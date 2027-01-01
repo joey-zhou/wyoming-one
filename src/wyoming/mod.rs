@@ -12,7 +12,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::audio::{
-    decode_pcm_to_16k_mono, waveform_peaks, MONO_CHANNELS, PCM16_WIDTH_BYTES, TARGET_SAMPLE_RATE,
+    decode_pcm_to_16k_mono, is_valid_sample_rate, load_chime_pcm16, normalize_pcm16_le,
+    waveform_peaks, ChimeKind, MONO_CHANNELS, PCM16_WIDTH_BYTES, TARGET_SAMPLE_RATE,
 };
 use crate::config::{Config, VERSION};
 use crate::onnx::{OnnxPool, KOKORO_VOICES};
@@ -71,6 +72,7 @@ async fn handle_connection(
     let mut format = AudioFormat::default();
     let mut asr_samples: Vec<f32> = Vec::new();
     let mut asr_lang: Option<String> = None;
+    let mut invalid_rate: Option<u32> = None;
     let mut active_trace: Option<TraceBuilder> = None;
 
     // Streaming TTS accumulator for `synthesize-start` -> `synthesize-chunk`* -> `synthesize-stop`.
@@ -91,6 +93,7 @@ async fn handle_connection(
             }
             "transcribe" => {
                 asr_samples.clear();
+                invalid_rate = None;
                 asr_lang = event.data_str("language").map(str::to_string);
                 let satellite_id = event
                     .data_str("satellite_id")
@@ -100,8 +103,13 @@ async fn handle_connection(
                 debug!(%peer, lang = ?asr_lang, "Wyoming transcribe started");
             }
             "audio-start" => {
+                let rate = event.data_u32("rate").unwrap_or(TARGET_SAMPLE_RATE);
+                invalid_rate = (!is_valid_sample_rate(rate)).then_some(rate);
+                if let Some(bad) = invalid_rate {
+                    warn!(%peer, rate = bad, "Wyoming audio-start reported invalid sample rate");
+                }
                 format = AudioFormat {
-                    rate: event.data_u32("rate").unwrap_or(TARGET_SAMPLE_RATE),
+                    rate,
                     width: event.data_u16("width").unwrap_or(PCM16_WIDTH_BYTES),
                     channels: event.data_u16("channels").unwrap_or(MONO_CHANNELS),
                 };
@@ -114,6 +122,10 @@ async fn handle_connection(
                 let rate = event.data_u32("rate").unwrap_or(format.rate);
                 let width = event.data_u16("width").unwrap_or(format.width);
                 let channels = event.data_u16("channels").unwrap_or(format.channels);
+                if !is_valid_sample_rate(rate) {
+                    invalid_rate = Some(rate);
+                    continue;
+                }
                 if !event.payload.is_empty() && asr_samples.len() < max_samples {
                     let converted = decode_pcm_to_16k_mono(&event.payload, rate, width, channels);
                     let remaining = max_samples.saturating_sub(asr_samples.len());
@@ -123,10 +135,15 @@ async fn handle_connection(
             "audio-stop" => {
                 let samples = std::mem::take(&mut asr_samples);
                 let lang = asr_lang.take();
+                let bad_rate = invalid_rate.take();
                 let trace = active_trace
                     .take()
                     .unwrap_or_else(|| TraceBuilder::start("wyoming", None));
-                let resp = process_asr_and_speaker(&state, samples, lang, trace).await;
+                let resp = if let Some(rate) = bad_rate {
+                    record_invalid_rate_response(&state, rate, trace)
+                } else {
+                    process_asr_and_speaker(&state, samples, lang, trace).await
+                };
                 write_event(&mut writer, &resp).await?;
             }
             "synthesize" => {
@@ -159,6 +176,30 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+fn record_invalid_rate_response(
+    state: &Arc<WyomingState>,
+    rate: u32,
+    mut trace: TraceBuilder,
+) -> WyomingEvent {
+    let msg = format!("unsupported sample rate {rate} Hz (expected 8000..=96000 Hz)");
+    trace.set_verdict("ERROR", Some(format!("SAMPLE_RATE_INVALID: {msg}")));
+    trace.push_stage(
+        "ASR",
+        trace.elapsed_ms(),
+        0,
+        StageStatus::Error,
+        Some(format!("SAMPLE_RATE_INVALID: {msg}")),
+    );
+    state.traces.record(trace.finish());
+    let mut ctx = Map::new();
+    ctx.insert("error_code".to_string(), json!("SAMPLE_RATE_INVALID"));
+    ctx.insert("error".to_string(), json!(msg));
+    let mut data = Map::new();
+    data.insert("text".to_string(), json!(""));
+    data.insert("context".to_string(), Value::Object(ctx));
+    WyomingEvent::with_data("transcript", data)
 }
 
 async fn process_asr_and_speaker(
@@ -208,7 +249,7 @@ async fn process_asr_and_speaker(
                     spk_start_offset,
                     dur,
                     StageStatus::Error,
-                    Some(err),
+                    Some(err.to_string()),
                 );
                 Some(guest)
             }
@@ -242,12 +283,37 @@ async fn process_asr_and_speaker(
         }
         Err(err) => {
             let dur = asr_t0.elapsed().as_millis() as u64;
-            warn!(%err, "ASR inference failed");
-            trace.set_verdict("ERROR", Some(err.clone()));
-            trace.push_stage("ASR", asr_start_offset, dur, StageStatus::Error, Some(err));
+            let detail = err.to_string();
+            let is_silent = err.code == "AUDIO_SILENT";
+            if is_silent {
+                debug!(%err, "skipping ASR for silent utterance");
+                trace.push_stage(
+                    "ASR",
+                    asr_start_offset,
+                    dur,
+                    StageStatus::Skipped,
+                    Some(detail),
+                );
+            } else {
+                warn!(%err, "ASR inference failed");
+                trace.set_verdict("ERROR", Some(detail.clone()));
+                trace.push_stage(
+                    "ASR",
+                    asr_start_offset,
+                    dur,
+                    StageStatus::Error,
+                    Some(detail),
+                );
+            }
             state.traces.record(trace.finish());
+            let mut ctx = Map::new();
+            ctx.insert("error_code".to_string(), json!(err.code));
+            if !is_silent {
+                ctx.insert("error".to_string(), json!(err.message));
+            }
             let mut data = Map::new();
             data.insert("text".to_string(), json!(""));
+            data.insert("context".to_string(), Value::Object(ctx));
             return WyomingEvent::with_data("transcript", data);
         }
     };
@@ -321,6 +387,7 @@ where
 
     while let Some(chunk) = chunk_rx.recv().await {
         let sample_rate = chunk.sample_rate;
+        let frame_bytes = ((sample_rate as usize) * usize::from(PCM16_WIDTH_BYTES) / 10).max(640);
         if !started {
             first_chunk_ms = Some(t0.elapsed().as_millis() as u64);
             let mut start_data = Map::new();
@@ -329,20 +396,34 @@ where
             start_data.insert("channels".to_string(), json!(MONO_CHANNELS));
             write_event(writer, &WyomingEvent::with_data("audio-start", start_data)).await?;
             started = true;
+
+            if state.config.chime_enabled {
+                match load_chime_pcm16(
+                    state.config.chime_response_wav.as_deref(),
+                    ChimeKind::Response,
+                    sample_rate,
+                    state.config.tts_normalize_mode,
+                    state.config.tts_target_dbfs,
+                    state.config.tts_gain_db,
+                ) {
+                    Ok(chime_pcm) => {
+                        write_pcm_chunks(writer, sample_rate, &chime_pcm, frame_bytes).await?;
+                    }
+                    Err(err) => {
+                        warn!(%err, "skipping response chime due to load error");
+                    }
+                }
+            }
         }
+        let leveled = normalize_pcm16_le(
+            &chunk.pcm16_le,
+            state.config.tts_normalize_mode,
+            state.config.tts_target_dbfs,
+            state.config.tts_gain_db,
+            18.0,
+        );
         // Stream ~100ms PCM frames so Home Assistant satellites begin playback immediately.
-        let frame_bytes = ((sample_rate as usize) * usize::from(PCM16_WIDTH_BYTES) / 10).max(640);
-        for slice in chunk.pcm16_le.chunks(frame_bytes) {
-            let mut chunk_data = Map::new();
-            chunk_data.insert("rate".to_string(), json!(sample_rate));
-            chunk_data.insert("width".to_string(), json!(PCM16_WIDTH_BYTES));
-            chunk_data.insert("channels".to_string(), json!(MONO_CHANNELS));
-            write_event(
-                writer,
-                &WyomingEvent::with_payload("audio-chunk", chunk_data, slice.to_vec()),
-            )
-            .await?;
-        }
+        write_pcm_chunks(writer, sample_rate, &leveled, frame_bytes).await?;
     }
 
     let synth_result = synth_task
@@ -369,9 +450,15 @@ where
                 total_tts_ms,
                 StageStatus::Ok,
                 Some(format!(
-                    "Kokoro {}Hz TTFB={}ms ({} samples)",
+                    "Kokoro {}Hz TTFB={}ms norm={}{} ({} samples)",
                     sr,
                     first_chunk_ms.unwrap_or(total_tts_ms),
+                    state.config.tts_normalize_mode,
+                    if state.config.tts_gain_db.abs() > 0.01 {
+                        format!(" {:+.1}dB", state.config.tts_gain_db)
+                    } else {
+                        String::new()
+                    },
                     samples
                 )),
             );
@@ -382,22 +469,46 @@ where
                 write_event(writer, &WyomingEvent::new("audio-stop")).await?;
             } else {
                 let mut err_data = Map::new();
-                err_data.insert("text".to_string(), json!(err));
-                err_data.insert("code".to_string(), json!("tts_error"));
+                err_data.insert("text".to_string(), json!(err.message));
+                err_data.insert("code".to_string(), json!(err.code));
                 write_event(writer, &WyomingEvent::with_data("error", err_data)).await?;
             }
-            trace.set_verdict("ERROR", Some(err.clone()));
+            let detail = err.to_string();
+            trace.set_verdict("ERROR", Some(detail.clone()));
             trace.push_stage(
                 "TTS",
                 tts_start_offset,
                 total_tts_ms,
                 StageStatus::Error,
-                Some(err),
+                Some(detail),
             );
         }
     }
 
     state.traces.record(trace.finish());
+    Ok(())
+}
+
+async fn write_pcm_chunks<W>(
+    writer: &mut W,
+    sample_rate: u32,
+    pcm16_le: &[u8],
+    frame_bytes: usize,
+) -> io::Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    for slice in pcm16_le.chunks(frame_bytes) {
+        let mut chunk_data = Map::new();
+        chunk_data.insert("rate".to_string(), json!(sample_rate));
+        chunk_data.insert("width".to_string(), json!(PCM16_WIDTH_BYTES));
+        chunk_data.insert("channels".to_string(), json!(MONO_CHANNELS));
+        write_event(
+            writer,
+            &WyomingEvent::with_payload("audio-chunk", chunk_data, slice.to_vec()),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -518,6 +629,29 @@ mod tests {
         assert_eq!(info.event_type, "info");
         assert!(info.data.get("asr").and_then(Value::as_array).is_some());
         assert!(info.data.get("tts").and_then(Value::as_array).is_some());
+
+        // Single malformed sample-rate turn must return a structured error code without dropping TCP.
+        let mut bad_start = Map::new();
+        bad_start.insert("rate".to_string(), json!(0));
+        write_event(&mut w, &WyomingEvent::with_data("audio-start", bad_start))
+            .await
+            .expect("send bad audio-start");
+        write_event(&mut w, &WyomingEvent::new("audio-stop"))
+            .await
+            .expect("send audio-stop");
+        let err_tx = read_event(&mut reader)
+            .await
+            .expect("read transcript")
+            .expect("some transcript");
+        assert_eq!(err_tx.event_type, "transcript");
+        assert_eq!(
+            err_tx
+                .data
+                .get("context")
+                .and_then(|c| c.get("error_code"))
+                .and_then(Value::as_str),
+            Some("SAMPLE_RATE_INVALID")
+        );
 
         write_event(&mut w, &WyomingEvent::new("ping"))
             .await

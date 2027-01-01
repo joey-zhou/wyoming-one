@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added configurable pure-Rust Peak/RMS loudness normalization and smooth soft-clipper for TTS and chime playback (`WYOMING_ONE_TTS_NORMALIZE`, `WYOMING_ONE_TTS_TARGET_DBFS`, `WYOMING_ONE_TTS_GAIN_DB`, and optional OpenAI `/v1/audio/speech` fields `normalize`, `target_dbfs`, `gain_db`, `chime`), addressing quiet satellite playback (`OHF-Voice/linux-voice-assistant#290`).
+- Added built-in click-free wake/response/error chime synthesis and custom WAV chime loading (`WYOMING_ONE_CHIME_ENABLED`, `WYOMING_ONE_CHIME_WAKE_WAV`, `WYOMING_ONE_CHIME_RESPONSE_WAV`, and `GET /api/chime`), addressing custom notification sounds (`#747`).
+- Added per-pipeline inference timeouts, circuit breakers, structured error codes (`MODEL_MISSING`, `AUDIO_SILENT`, `SAMPLE_RATE_INVALID`, `INFERENCE_TIMEOUT`, `CIRCUIT_OPEN`), and `GET /api/diagnostics` self-check reporting so single faults never drop persistent Wyoming TCP connections (`#765`).
+- Upgraded the embedded Vue 3 HUD with an interactive **Voiceprint Gate Live Simulator** (Cosine vs Threshold meter + restricted command denial card), playground loudness/chime controls, and live diagnostics panel.
+
 ## 0.2.0
 
 - Added OpenAI-compatible audio HTTP endpoints on `:8090` (`GET /v1/models`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`) with CORS and optional speaker role response headers.

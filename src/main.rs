@@ -386,6 +386,14 @@ fn run_doctor(config: &Config) -> ExitCode {
         config.asr_profile, config.no_speech_grace_ms
     );
     println!(
+        "  TTS loudness      : {} (target={:.1}dBFS, gain={:+.1}dB) | Chime: {} | Timeout: {}s",
+        config.tts_normalize_mode,
+        config.tts_target_dbfs,
+        config.tts_gain_db,
+        if config.chime_enabled { "on" } else { "off" },
+        config.inference_timeout_secs
+    );
+    println!(
         "  SemanticTurn      : {} (threshold={:.2}, grace={}ms)",
         if config.semantic_turn_enabled {
             "enabled"
@@ -438,6 +446,21 @@ fn run_doctor(config: &Config) -> ExitCode {
         Err(err) => {
             ok = false;
             eprintln!("  [FAIL   ] Speaker store error: {err}");
+        }
+    }
+
+    for (label, path_opt) in [
+        ("wake chime", config.chime_wake_wav.as_deref()),
+        ("response chime", config.chime_response_wav.as_deref()),
+    ] {
+        if let Some(path) = path_opt {
+            match read_wav_16k_mono(path) {
+                Ok(_) => println!("  [OK     ] Custom {label}: {}", path.display()),
+                Err(err) => {
+                    ok = false;
+                    eprintln!("  [FAIL   ] Custom {label} '{}': {err}", path.display());
+                }
+            }
         }
     }
 

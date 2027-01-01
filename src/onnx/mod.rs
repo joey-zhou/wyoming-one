@@ -1,9 +1,11 @@
 pub mod models;
 
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use sherpa_onnx::{
     GenerationConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig,
     OfflineTtsKokoroModelConfig, OfflineTtsModelConfig, OnlineRecognizer, OnlineRecognizerConfig,
@@ -13,12 +15,230 @@ use sherpa_onnx::{
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
 
-use crate::audio::{f32_to_pcm16_le_bytes, TARGET_SAMPLE_RATE};
+use crate::audio::{check_audio_health, f32_to_pcm16_le_bytes, AudioHealth, TARGET_SAMPLE_RATE};
 use crate::config::{AsrProfile, Config};
 use crate::onnx::models::{
     resolve_asr_files_for_profile, resolve_kokoro_files, resolve_speaker_model, resolve_vad_model,
     AsrModelFiles,
 };
+use crate::speaker::now_unix_ms;
+
+const BREAKER_FAILURE_THRESHOLD: u32 = 3;
+const BREAKER_COOLDOWN_SECS: u64 = 30;
+
+/// Structured pipeline error carrying a stable code so callers and diagnostics never parse prose.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineError {
+    pub code: &'static str,
+    pub stage: &'static str,
+    pub message: String,
+}
+
+impl PipelineError {
+    pub fn new(stage: &'static str, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            stage,
+            message: message.into(),
+        }
+    }
+
+    /// Only infrastructure failures trip the breaker; bad/silent user audio must never lock out a pipeline.
+    pub fn trips_breaker(&self) -> bool {
+        matches!(
+            self.code,
+            "MODEL_MISSING"
+                | "MODEL_LOAD_FAILED"
+                | "INFERENCE_TIMEOUT"
+                | "INFERENCE_FAILED"
+                | "WORKER_PANIC"
+        )
+    }
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Snapshot of one inference sub-pipeline exposed by `/api/diagnostics`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipelineHealth {
+    pub name: &'static str,
+    pub status: &'static str,
+    pub model_present: bool,
+    pub model_path: String,
+    pub circuit_state: CircuitState,
+    pub consecutive_failures: u32,
+    pub total_errors: u64,
+    pub last_error_code: Option<String>,
+    pub last_error_message: Option<String>,
+    pub last_error_at_ms: Option<u64>,
+    pub retry_after_ms: u64,
+    pub last_ok_ms: Option<u64>,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug)]
+struct CircuitBreakerInner {
+    state: CircuitState,
+    consecutive_failures: u32,
+    total_errors: u64,
+    opened_at: Option<Instant>,
+    last_error_code: Option<String>,
+    last_error_message: Option<String>,
+    last_error_at_ms: Option<u64>,
+    last_ok_ms: Option<u64>,
+}
+
+/// Lightweight per-pipeline breaker preventing repeated model crashes or stalls from wedging TCP streams.
+struct CircuitBreaker {
+    stage: &'static str,
+    failure_threshold: u32,
+    cooldown: Duration,
+    inner: Mutex<CircuitBreakerInner>,
+}
+
+impl CircuitBreaker {
+    fn new(stage: &'static str, failure_threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            stage,
+            failure_threshold: failure_threshold.max(1),
+            cooldown,
+            inner: Mutex::new(CircuitBreakerInner {
+                state: CircuitState::Closed,
+                consecutive_failures: 0,
+                total_errors: 0,
+                opened_at: None,
+                last_error_code: None,
+                last_error_message: None,
+                last_error_at_ms: None,
+                last_ok_ms: None,
+            }),
+        }
+    }
+
+    fn allow_request(&self) -> Result<(), PipelineError> {
+        self.allow_request_at(Instant::now())
+    }
+
+    fn allow_request_at(&self, now: Instant) -> Result<(), PipelineError> {
+        let mut g = self.inner.lock().expect("breaker lock poisoned");
+        match g.state {
+            CircuitState::Closed | CircuitState::HalfOpen => Ok(()),
+            CircuitState::Open => {
+                if let Some(opened_at) = g.opened_at {
+                    let elapsed = now.duration_since(opened_at);
+                    if elapsed >= self.cooldown {
+                        g.state = CircuitState::HalfOpen;
+                        return Ok(());
+                    }
+                    let wait_ms = (self.cooldown - elapsed).as_millis() as u64;
+                    return Err(PipelineError::new(
+                        self.stage,
+                        "CIRCUIT_OPEN",
+                        format!(
+                            "{} pipeline temporarily paused after repeated failures (retry in {}ms)",
+                            self.stage, wait_ms
+                        ),
+                    ));
+                }
+                g.state = CircuitState::HalfOpen;
+                Ok(())
+            }
+        }
+    }
+
+    fn record_success(&self) {
+        let mut g = self.inner.lock().expect("breaker lock poisoned");
+        g.state = CircuitState::Closed;
+        g.consecutive_failures = 0;
+        g.opened_at = None;
+        g.last_ok_ms = Some(now_unix_ms());
+    }
+
+    fn record_error(&self, err: &PipelineError) {
+        self.record_error_at(err, Instant::now());
+    }
+
+    fn record_error_at(&self, err: &PipelineError, now: Instant) {
+        let mut g = self.inner.lock().expect("breaker lock poisoned");
+        g.total_errors = g.total_errors.saturating_add(1);
+        g.last_error_code = Some(err.code.to_string());
+        g.last_error_message = Some(err.message.clone());
+        g.last_error_at_ms = Some(now_unix_ms());
+
+        if !err.trips_breaker() {
+            return;
+        }
+        g.consecutive_failures = g.consecutive_failures.saturating_add(1);
+        if g.state == CircuitState::HalfOpen || g.consecutive_failures >= self.failure_threshold {
+            g.state = CircuitState::Open;
+            g.opened_at = Some(now);
+        }
+    }
+
+    fn snapshot(
+        &self,
+        model_present: bool,
+        model_path: String,
+        timeout_secs: u64,
+    ) -> PipelineHealth {
+        let now = Instant::now();
+        let g = self.inner.lock().expect("breaker lock poisoned");
+        let (circuit_state, retry_after_ms) = match g.state {
+            CircuitState::Open => {
+                if let Some(opened_at) = g.opened_at {
+                    let elapsed = now.duration_since(opened_at);
+                    if elapsed >= self.cooldown {
+                        (CircuitState::HalfOpen, 0)
+                    } else {
+                        (
+                            CircuitState::Open,
+                            (self.cooldown - elapsed).as_millis() as u64,
+                        )
+                    }
+                } else {
+                    (CircuitState::HalfOpen, 0)
+                }
+            }
+            other => (other, 0),
+        };
+        let status = if circuit_state == CircuitState::Open {
+            "circuit_open"
+        } else if !model_present {
+            "missing_model"
+        } else if g.consecutive_failures > 0 {
+            "degraded"
+        } else {
+            "ready"
+        };
+        PipelineHealth {
+            name: self.stage,
+            status,
+            model_present,
+            model_path,
+            circuit_state,
+            consecutive_failures: g.consecutive_failures,
+            total_errors: g.total_errors,
+            last_error_code: g.last_error_code.clone(),
+            last_error_message: g.last_error_message.clone(),
+            last_error_at_ms: g.last_error_at_ms,
+            retry_after_ms,
+            last_ok_ms: g.last_ok_ms,
+            timeout_secs,
+        }
+    }
+}
 
 /// Canonical Kokoro-82M multi-lang v1.0 voice metadata exposed to Wyoming `describe`.
 #[derive(Debug, Clone, Copy)]
@@ -157,17 +377,24 @@ pub struct OnnxPool {
     asr: Arc<Mutex<TimedSlot<AsrSession>>>,
     tts: Arc<Mutex<TimedSlot<OfflineTts>>>,
     speaker: Arc<Mutex<TimedSlot<SpeakerEmbeddingExtractor>>>,
+    asr_breaker: CircuitBreaker,
+    tts_breaker: CircuitBreaker,
+    speaker_breaker: CircuitBreaker,
 }
 
 impl OnnxPool {
     pub fn new(config: Config) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(config.onnx_max_concurrent.max(1)));
+        let cooldown = Duration::from_secs(BREAKER_COOLDOWN_SECS);
         Arc::new(Self {
             config,
             permits,
             asr: Arc::new(Mutex::new(TimedSlot::default())),
             tts: Arc::new(Mutex::new(TimedSlot::default())),
             speaker: Arc::new(Mutex::new(TimedSlot::default())),
+            asr_breaker: CircuitBreaker::new("asr", BREAKER_FAILURE_THRESHOLD, cooldown),
+            tts_breaker: CircuitBreaker::new("tts", BREAKER_FAILURE_THRESHOLD, cooldown),
+            speaker_breaker: CircuitBreaker::new("speaker", BREAKER_FAILURE_THRESHOLD, cooldown),
         })
     }
 
@@ -177,6 +404,35 @@ impl OnnxPool {
 
     pub fn asr_profile(&self) -> AsrProfile {
         self.config.asr_profile
+    }
+
+    /// Returns live health and circuit-breaker state for each inference sub-pipeline.
+    pub fn pipeline_health(&self) -> Vec<PipelineHealth> {
+        let asr_dir = match self.config.asr_profile {
+            AsrProfile::Whisper => self.config.models_dir.join("asr"),
+            AsrProfile::SenseVoice => self.config.models_dir.join("asr").join("sensevoice"),
+            AsrProfile::Parakeet => self.config.models_dir.join("asr").join("parakeet"),
+        };
+        let asr_ok =
+            resolve_asr_files_for_profile(&self.config.models_dir, self.config.asr_profile)
+                .is_some();
+        let tts_ok = resolve_kokoro_files(&self.config.models_dir).is_some();
+        let spk_ok = resolve_speaker_model(&self.config.models_dir).is_some();
+        let timeout_secs = self.config.inference_timeout_secs;
+        vec![
+            self.asr_breaker
+                .snapshot(asr_ok, asr_dir.display().to_string(), timeout_secs),
+            self.tts_breaker.snapshot(
+                tts_ok,
+                self.config.models_dir.join("tts").display().to_string(),
+                timeout_secs,
+            ),
+            self.speaker_breaker.snapshot(
+                spk_ok,
+                self.config.models_dir.join("speaker").display().to_string(),
+                timeout_secs,
+            ),
+        ]
     }
 
     /// Periodically releases idle heavy ONNX sessions in low-memory mode to keep baseline RSS small.
@@ -215,45 +471,136 @@ impl OnnxPool {
         });
     }
 
-    /// Runs 16 kHz mono ASR on the bounded CPU blocking pool.
+    /// Runs 16 kHz mono ASR on the bounded CPU blocking pool with timeout and breaker protection.
     pub async fn transcribe(
         self: &Arc<Self>,
         samples_16k: Vec<f32>,
         language_hint: Option<String>,
-    ) -> Result<String, String> {
-        if samples_16k.is_empty() {
-            return Ok(String::new());
+    ) -> Result<String, PipelineError> {
+        match check_audio_health(&samples_16k, TARGET_SAMPLE_RATE) {
+            AudioHealth::Empty => return Ok(String::new()),
+            AudioHealth::Silent => {
+                return Err(PipelineError::new(
+                    "asr",
+                    "AUDIO_SILENT",
+                    "input audio is silent (RMS below floor); skipping ASR to avoid hallucination",
+                ));
+            }
+            AudioHealth::InvalidSampleRate => {
+                return Err(PipelineError::new(
+                    "asr",
+                    "SAMPLE_RATE_INVALID",
+                    "invalid audio sample rate",
+                ));
+            }
+            AudioHealth::Ok | AudioHealth::Clipped => {}
         }
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "inference pool closed".to_string())?;
+        self.asr_breaker.allow_request()?;
+
+        let timeout = Duration::from_secs(self.config.inference_timeout_secs);
         let pool = Arc::clone(self);
-        tokio::task::spawn_blocking(move || pool.transcribe_blocking(&samples_16k, language_hint))
+        let res = tokio::time::timeout(timeout, async move {
+            let _permit =
+                pool.permits.clone().acquire_owned().await.map_err(|_| {
+                    PipelineError::new("asr", "POOL_CLOSED", "inference pool closed")
+                })?;
+            let worker_pool = Arc::clone(&pool);
+            tokio::task::spawn_blocking(move || {
+                worker_pool.transcribe_blocking(&samples_16k, language_hint)
+            })
             .await
-            .map_err(|e| format!("ASR worker panicked: {e}"))?
+            .map_err(|e| {
+                PipelineError::new("asr", "WORKER_PANIC", format!("ASR worker panicked: {e}"))
+            })?
+        })
+        .await;
+
+        match res {
+            Ok(Ok(text)) => {
+                self.asr_breaker.record_success();
+                Ok(text)
+            }
+            Ok(Err(err)) => {
+                self.asr_breaker.record_error(&err);
+                Err(err)
+            }
+            Err(_) => {
+                let err = PipelineError::new(
+                    "asr",
+                    "INFERENCE_TIMEOUT",
+                    format!(
+                        "ASR inference timed out after {}s",
+                        self.config.inference_timeout_secs
+                    ),
+                );
+                self.asr_breaker.record_error(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Extracts a normalized speaker embedding vector from 16 kHz mono speech samples.
     pub async fn extract_speaker_embedding(
         self: &Arc<Self>,
         samples_16k: Vec<f32>,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<Vec<f32>, PipelineError> {
         if samples_16k.len() < (TARGET_SAMPLE_RATE as usize / 4) {
-            return Err("audio too short for speaker embedding (need >= 250ms)".to_string());
+            return Err(PipelineError::new(
+                "speaker",
+                "AUDIO_TOO_SHORT",
+                "audio too short for speaker embedding (need >= 250ms)",
+            ));
         }
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "inference pool closed".to_string())?;
+        if check_audio_health(&samples_16k, TARGET_SAMPLE_RATE) == AudioHealth::Silent {
+            return Err(PipelineError::new(
+                "speaker",
+                "AUDIO_SILENT",
+                "audio is silent; skipping speaker verification",
+            ));
+        }
+        self.speaker_breaker.allow_request()?;
+
+        let timeout = Duration::from_secs(self.config.inference_timeout_secs);
         let pool = Arc::clone(self);
-        tokio::task::spawn_blocking(move || pool.extract_speaker_blocking(&samples_16k))
-            .await
-            .map_err(|e| format!("speaker worker panicked: {e}"))?
+        let res = tokio::time::timeout(timeout, async move {
+            let _permit = pool.permits.clone().acquire_owned().await.map_err(|_| {
+                PipelineError::new("speaker", "POOL_CLOSED", "inference pool closed")
+            })?;
+            let worker_pool = Arc::clone(&pool);
+            tokio::task::spawn_blocking(move || worker_pool.extract_speaker_blocking(&samples_16k))
+                .await
+                .map_err(|e| {
+                    PipelineError::new(
+                        "speaker",
+                        "WORKER_PANIC",
+                        format!("speaker worker panicked: {e}"),
+                    )
+                })?
+        })
+        .await;
+
+        match res {
+            Ok(Ok(emb)) => {
+                self.speaker_breaker.record_success();
+                Ok(emb)
+            }
+            Ok(Err(err)) => {
+                self.speaker_breaker.record_error(&err);
+                Err(err)
+            }
+            Err(_) => {
+                let err = PipelineError::new(
+                    "speaker",
+                    "INFERENCE_TIMEOUT",
+                    format!(
+                        "speaker embedding timed out after {}s",
+                        self.config.inference_timeout_secs
+                    ),
+                );
+                self.speaker_breaker.record_error(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Streams Kokoro-82M neural TTS chunks onto `chunk_tx` as each sentence finishes synthesizing.
@@ -264,23 +611,53 @@ impl OnnxPool {
         voice_name: Option<String>,
         speed: Option<f32>,
         chunk_tx: mpsc::UnboundedSender<TtsAudioChunk>,
-    ) -> Result<(u32, usize), String> {
+    ) -> Result<(u32, usize), PipelineError> {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
             return Ok((24_000, 0));
         }
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| "inference pool closed".to_string())?;
+        self.tts_breaker.allow_request()?;
+
+        let timeout = Duration::from_secs(self.config.inference_timeout_secs);
         let pool = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            pool.synthesize_blocking(&trimmed, voice_name.as_deref(), speed, chunk_tx)
+        let res = tokio::time::timeout(timeout, async move {
+            let _permit =
+                pool.permits.clone().acquire_owned().await.map_err(|_| {
+                    PipelineError::new("tts", "POOL_CLOSED", "inference pool closed")
+                })?;
+            let worker_pool = Arc::clone(&pool);
+            tokio::task::spawn_blocking(move || {
+                worker_pool.synthesize_blocking(&trimmed, voice_name.as_deref(), speed, chunk_tx)
+            })
+            .await
+            .map_err(|e| {
+                PipelineError::new("tts", "WORKER_PANIC", format!("TTS worker panicked: {e}"))
+            })?
         })
-        .await
-        .map_err(|e| format!("TTS worker panicked: {e}"))?
+        .await;
+
+        match res {
+            Ok(Ok(out)) => {
+                self.tts_breaker.record_success();
+                Ok(out)
+            }
+            Ok(Err(err)) => {
+                self.tts_breaker.record_error(&err);
+                Err(err)
+            }
+            Err(_) => {
+                let err = PipelineError::new(
+                    "tts",
+                    "INFERENCE_TIMEOUT",
+                    format!(
+                        "TTS synthesis timed out after {}s",
+                        self.config.inference_timeout_secs
+                    ),
+                );
+                self.tts_breaker.record_error(&err);
+                Err(err)
+            }
+        }
     }
 
     /// Creates a per-stream Silero VAD frame detector if `silero_vad.int8.onnx` is present on disk.
@@ -310,7 +687,7 @@ impl OnnxPool {
         &self,
         samples_16k: &[f32],
         language_hint: Option<String>,
-    ) -> Result<String, String> {
+    ) -> Result<String, PipelineError> {
         // Evict Kokoro TTS before loading ASR in low-memory mode so peak RSS stays <200MB.
         if !self.config.keep_warm {
             if let Ok(mut tts) = self.tts.lock() {
@@ -333,7 +710,7 @@ impl OnnxPool {
         let mut guard = self
             .asr
             .lock()
-            .map_err(|_| "ASR session lock poisoned".to_string())?;
+            .map_err(|_| PipelineError::new("asr", "POOL_CLOSED", "ASR session lock poisoned"))?;
         let needs_reload = match guard.session.as_ref() {
             None => true,
             Some(AsrSession::Offline {
@@ -382,22 +759,25 @@ impl OnnxPool {
         }
     }
 
-    pub fn extract_speaker_blocking(&self, samples_16k: &[f32]) -> Result<Vec<f32>, String> {
+    pub fn extract_speaker_blocking(&self, samples_16k: &[f32]) -> Result<Vec<f32>, PipelineError> {
         // Evict Kokoro TTS before loading SpeakerID in low-memory mode to prevent combined RSS spikes.
         if !self.config.keep_warm {
             if let Ok(mut tts) = self.tts.lock() {
                 tts.session = None;
             }
         }
-        let mut guard = self
-            .speaker
-            .lock()
-            .map_err(|_| "speaker session lock poisoned".to_string())?;
+        let mut guard = self.speaker.lock().map_err(|_| {
+            PipelineError::new("speaker", "POOL_CLOSED", "speaker session lock poisoned")
+        })?;
         if guard.session.is_none() {
             let model_path = resolve_speaker_model(&self.config.models_dir).ok_or_else(|| {
-                format!(
-                    "speaker embedding model missing in {}; run `wyoming-one pull-models`",
-                    self.config.models_dir.join("speaker").display()
+                PipelineError::new(
+                    "speaker",
+                    "MODEL_MISSING",
+                    format!(
+                        "speaker embedding model missing in {}; run `wyoming-one pull-models`",
+                        self.config.models_dir.join("speaker").display()
+                    ),
                 )
             })?;
             let cfg = SpeakerEmbeddingExtractorConfig {
@@ -407,9 +787,13 @@ impl OnnxPool {
                 provider: Some("cpu".to_string()),
             };
             let extractor = SpeakerEmbeddingExtractor::create(&cfg).ok_or_else(|| {
-                format!(
-                    "failed to create speaker extractor from {}",
-                    model_path.display()
+                PipelineError::new(
+                    "speaker",
+                    "MODEL_LOAD_FAILED",
+                    format!(
+                        "failed to create speaker extractor from {}",
+                        model_path.display()
+                    ),
                 )
             })?;
             info!(model = %model_path.display(), dim = extractor.dim(), "loaded Clean-Room speaker embedding model");
@@ -420,17 +804,29 @@ impl OnnxPool {
             .session
             .as_ref()
             .expect("speaker extractor initialized");
-        let stream = extractor
-            .create_stream()
-            .ok_or_else(|| "failed to create speaker embedding stream".to_string())?;
+        let stream = extractor.create_stream().ok_or_else(|| {
+            PipelineError::new(
+                "speaker",
+                "INFERENCE_FAILED",
+                "failed to create speaker embedding stream",
+            )
+        })?;
         stream.accept_waveform(TARGET_SAMPLE_RATE as i32, samples_16k);
         stream.input_finished();
         if !extractor.is_ready(&stream) {
-            return Err("insufficient voiced audio for speaker embedding".to_string());
+            return Err(PipelineError::new(
+                "speaker",
+                "AUDIO_TOO_SHORT",
+                "insufficient voiced audio for speaker embedding",
+            ));
         }
-        extractor
-            .compute(&stream)
-            .ok_or_else(|| "speaker embedding inference returned empty vector".to_string())
+        extractor.compute(&stream).ok_or_else(|| {
+            PipelineError::new(
+                "speaker",
+                "INFERENCE_FAILED",
+                "speaker embedding inference returned empty vector",
+            )
+        })
     }
 
     fn synthesize_blocking(
@@ -439,7 +835,7 @@ impl OnnxPool {
         voice_name: Option<&str>,
         speed: Option<f32>,
         chunk_tx: mpsc::UnboundedSender<TtsAudioChunk>,
-    ) -> Result<(u32, usize), String> {
+    ) -> Result<(u32, usize), PipelineError> {
         // Evict ASR & Speaker sessions before loading Kokoro TTS in low-memory mode to stay <200MB RSS.
         if !self.config.keep_warm {
             if let Ok(mut asr) = self.asr.lock() {
@@ -453,7 +849,7 @@ impl OnnxPool {
         let mut guard = self
             .tts
             .lock()
-            .map_err(|_| "TTS session lock poisoned".to_string())?;
+            .map_err(|_| PipelineError::new("tts", "POOL_CLOSED", "TTS session lock poisoned"))?;
         if guard.session.is_none() {
             let loaded = self.load_kokoro_session()?;
             guard.session = Some(loaded);
@@ -493,7 +889,13 @@ impl OnnxPool {
                         .is_ok()
                 }),
             )
-            .ok_or_else(|| "Kokoro-82M synthesis failed to produce audio".to_string())?;
+            .ok_or_else(|| {
+                PipelineError::new(
+                    "tts",
+                    "INFERENCE_FAILED",
+                    "Kokoro-82M synthesis failed to produce audio",
+                )
+            })?;
 
         // Fallback if backend did not invoke progress callback for a very short phrase.
         let total = audio.samples().len();
@@ -506,13 +908,17 @@ impl OnnxPool {
         Ok((sample_rate, total))
     }
 
-    fn load_asr_session(&self, target_lang: &str) -> Result<AsrSession, String> {
+    fn load_asr_session(&self, target_lang: &str) -> Result<AsrSession, PipelineError> {
         let profile = self.config.asr_profile;
         let files =
             resolve_asr_files_for_profile(&self.config.models_dir, profile).ok_or_else(|| {
-                format!(
-                    "ASR model for profile '{profile}' missing in {}; run `wyoming-one pull-models --asr-profile {profile}`",
-                    self.config.models_dir.join("asr").display()
+                PipelineError::new(
+                    "asr",
+                    "MODEL_MISSING",
+                    format!(
+                        "ASR model for profile '{profile}' missing in {}; run `wyoming-one pull-models --asr-profile {profile}`",
+                        self.config.models_dir.join("asr").display()
+                    ),
                 )
             })?;
 
@@ -533,9 +939,13 @@ impl OnnxPool {
                 cfg.model_config.provider = Some("cpu".to_string());
 
                 let rec = OfflineRecognizer::create(&cfg).ok_or_else(|| {
-                    format!(
-                        "failed to initialize Whisper ASR from {}",
-                        encoder.display()
+                    PipelineError::new(
+                        "asr",
+                        "MODEL_LOAD_FAILED",
+                        format!(
+                            "failed to initialize Whisper ASR from {}",
+                            encoder.display()
+                        ),
                     )
                 })?;
                 info!(encoder = %encoder.display(), lang = %target_lang, "loaded Clean-Room Whisper ASR session");
@@ -560,9 +970,13 @@ impl OnnxPool {
                 cfg.model_config.provider = Some("cpu".to_string());
 
                 let rec = OfflineRecognizer::create(&cfg).ok_or_else(|| {
-                    format!(
-                        "failed to initialize SenseVoice ASR from {}",
-                        model.display()
+                    PipelineError::new(
+                        "asr",
+                        "MODEL_LOAD_FAILED",
+                        format!(
+                            "failed to initialize SenseVoice ASR from {}",
+                            model.display()
+                        ),
                     )
                 })?;
                 info!(model = %model.display(), lang, "loaded Clean-Room SenseVoice-Small ASR session");
@@ -588,9 +1002,13 @@ impl OnnxPool {
                 cfg.model_config.provider = Some("cpu".to_string());
 
                 let rec = OfflineRecognizer::create(&cfg).ok_or_else(|| {
-                    format!(
-                        "failed to initialize Parakeet-TDT ASR from {}",
-                        encoder.display()
+                    PipelineError::new(
+                        "asr",
+                        "MODEL_LOAD_FAILED",
+                        format!(
+                            "failed to initialize Parakeet-TDT ASR from {}",
+                            encoder.display()
+                        ),
                     )
                 })?;
                 info!(encoder = %encoder.display(), "loaded Clean-Room Parakeet-TDT ASR session");
@@ -617,9 +1035,13 @@ impl OnnxPool {
                 cfg.enable_endpoint = true;
 
                 let rec = OnlineRecognizer::create(&cfg).ok_or_else(|| {
-                    format!(
-                        "failed to initialize streaming transducer ASR from {}",
-                        encoder.display()
+                    PipelineError::new(
+                        "asr",
+                        "MODEL_LOAD_FAILED",
+                        format!(
+                            "failed to initialize streaming transducer ASR from {}",
+                            encoder.display()
+                        ),
                     )
                 })?;
                 info!(encoder = %encoder.display(), "loaded Clean-Room Streaming Zipformer ASR session");
@@ -635,9 +1057,13 @@ impl OnnxPool {
                 cfg.enable_endpoint = true;
 
                 let rec = OnlineRecognizer::create(&cfg).ok_or_else(|| {
-                    format!(
-                        "failed to initialize streaming CTC ASR from {}",
-                        model.display()
+                    PipelineError::new(
+                        "asr",
+                        "MODEL_LOAD_FAILED",
+                        format!(
+                            "failed to initialize streaming CTC ASR from {}",
+                            model.display()
+                        ),
                     )
                 })?;
                 info!(model = %model.display(), "loaded Clean-Room Streaming Zipformer CTC ASR session");
@@ -646,11 +1072,15 @@ impl OnnxPool {
         }
     }
 
-    fn load_kokoro_session(&self) -> Result<OfflineTts, String> {
+    fn load_kokoro_session(&self) -> Result<OfflineTts, PipelineError> {
         let files = resolve_kokoro_files(&self.config.models_dir).ok_or_else(|| {
-            format!(
-                "Kokoro-82M TTS model missing in {}; run `wyoming-one pull-models`",
-                self.config.models_dir.join("tts").display()
+            PipelineError::new(
+                "tts",
+                "MODEL_MISSING",
+                format!(
+                    "Kokoro-82M TTS model missing in {}; run `wyoming-one pull-models`",
+                    self.config.models_dir.join("tts").display()
+                ),
             )
         })?;
         let lexicon = (!files.lexicons.is_empty()).then(|| {
@@ -690,9 +1120,13 @@ impl OnnxPool {
         };
         let tts = OfflineTts::create(&cfg).ok_or_else(|| {
             warn!(model = %files.model.display(), "Kokoro-82M initialization failed");
-            format!(
-                "failed to initialize Kokoro-82M TTS from {}",
-                files.model.display()
+            PipelineError::new(
+                "tts",
+                "MODEL_LOAD_FAILED",
+                format!(
+                    "failed to initialize Kokoro-82M TTS from {}",
+                    files.model.display()
+                ),
             )
         })?;
         info!(
@@ -716,4 +1150,43 @@ fn normalize_whisper_lang(raw: &str) -> String {
 
 fn path_to_string(p: &Path) -> String {
     p.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_breaker_transitions_and_ignores_user_audio_errors() {
+        let breaker = CircuitBreaker::new("asr", 2, Duration::from_secs(10));
+        let t0 = Instant::now();
+
+        // Silent/short audio errors must not trip the breaker.
+        let silent = PipelineError::new("asr", "AUDIO_SILENT", "silent");
+        breaker.record_error_at(&silent, t0);
+        breaker.record_error_at(&silent, t0);
+        breaker.record_error_at(&silent, t0);
+        assert!(breaker.allow_request_at(t0).is_ok());
+
+        // Two infrastructure failures open the circuit.
+        let timeout = PipelineError::new("asr", "INFERENCE_TIMEOUT", "timeout");
+        breaker.record_error_at(&timeout, t0);
+        assert!(breaker.allow_request_at(t0).is_ok());
+        breaker.record_error_at(&timeout, t0);
+
+        let blocked = breaker
+            .allow_request_at(t0 + Duration::from_secs(2))
+            .expect_err("circuit must be open");
+        assert_eq!(blocked.code, "CIRCUIT_OPEN");
+
+        // After cooldown expires, breaker half-opens and recovers on success.
+        assert!(breaker
+            .allow_request_at(t0 + Duration::from_secs(11))
+            .is_ok());
+        breaker.record_success();
+        let snap = breaker.snapshot(true, "/models/asr".to_string(), 30);
+        assert_eq!(snap.circuit_state, CircuitState::Closed);
+        assert_eq!(snap.consecutive_failures, 0);
+        assert_eq!(snap.status, "ready");
+    }
 }

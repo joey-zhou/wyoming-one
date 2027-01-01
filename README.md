@@ -25,7 +25,7 @@
 ---
 
 > **Community Project Notice**: `wyoming-one` is an **independent open-source voice engine** built to interoperate with Home Assistant `2026.12` and Open Home Foundation `Wyoming` / `Voice Support` protocols (not affiliated with or endorsed by Nabu Casa or the Open Home Foundation).  
-> **Release `v0.2.0`**: Now a **29 MB Drop-in Wyoming + OpenAI Audio Server**! Exposes OpenAI-compatible `GET /v1/models`, `POST /v1/audio/transcriptions`, and `POST /v1/audio/speech` on `:8090`, adds selectable Clean-Room ASR profiles (`--asr-profile whisper|sensevoice|parakeet`), aligns post-wake no-speech grace to **`1.5s`** (per `OHF-Voice/app-voice-support` PR #51), and ships the browser **Quick Voice Playground** for zero-HA hold-to-talk testing. Steady-state RSS on default `whisper` profile remains **29 MB** (15.8 MB idle).
+> **Release `v0.3.0`**: Tackles the top upstream satellite pain points (`OHF-Voice/linux-voice-assistant` `#290`, `#747`, `#765`)! Adds configurable **Peak/RMS loudness normalization + soft-clipper** and **built-in/custom WAV chimes** across Wyoming and OpenAI `/v1/audio/speech`, **per-pipeline timeout & circuit-breaker recovery** with structured `GET /api/diagnostics`, and upgrades the Vue 3 HUD with an interactive **Voiceprint Gate Live Simulator** (Cosine vs Threshold meter & denial card). Steady-state RSS on default `whisper` profile remains **29 MB** (15.8 MB idle).
 
 ## Why `wyoming-one`?
 
@@ -88,11 +88,13 @@ For wire protocol specs, bounded CPU ONNX thread-pool design, clean-room model l
 
 ## Key Features
 
-- [x] **Drop-in OpenAI Audio Server (`:8090/v1`)**: `GET /v1/models`, `POST /v1/audio/transcriptions` (multipart WAV/PCM, `language`, JSON/text/verbose_json + optional `X-Speaker-*` role headers), and `POST /v1/audio/speech` (Kokoro-82M WAV/PCM with `voice` & `speed`) with CORS enabled for Open WebUI, LibreChat, `omi-ai`, and SillyTavern.
+- [x] **Drop-in OpenAI Audio Server (`:8090/v1`)**: `GET /v1/models`, `POST /v1/audio/transcriptions` (multipart WAV/PCM, `language`, JSON/text/verbose_json + optional `X-Speaker-*` role headers), and `POST /v1/audio/speech` (Kokoro-82M WAV/PCM with `voice`, `speed`, `normalize`, `target_dbfs`, `gain_db`, and `chime`) with CORS enabled for Open WebUI, LibreChat, `omi-ai`, and SillyTavern.
+- [x] **Loudness Normalization & Custom Chimes**: Pure-Rust Peak/RMS normalization with smooth soft-clipper (fixes quiet voice satellites without clipping) plus synthesized or custom WAV wake/response/error earcons (`GET /api/chime`).
+- [x] **Resilient Pipelines & Self-Check Diagnostics**: Per-pipeline timeouts, circuit breakers, silent/sample-rate guards, and structured `GET /api/diagnostics` reporting so one bad turn never wedges a Wyoming TCP connection.
 - [x] **Unified Home Assistant Protocol Core**: Native Wyoming TCP (`:10400`) STT/TTS framing plus Home Assistant `2026.12` Voice Support (`:10900`) `/info`, `/run`, and `/health` with **`1.5s` post-wake no-speech grace** (`stt-vad-waiting`, aligned with `OHF-Voice/app-voice-support` PR #51).
 - [x] **Selectable Clean-Room ASR Profiles**: Switch between `--asr-profile whisper` (default `<200 MB` RAM), `sensevoice` (fast ZH/EN/JA/KO/YUE int8), and `parakeet` (fast EN + 24 EU languages TDT) without overwriting model folders.
 - [x] **Household Speaker Policy Gate**: Matches incoming speech against locally enrolled voiceprints (`Admin`, `Member`, `Child`, `Guest`) and suppresses restricted commands from guests or children before Home Assistant executes intents.
-- [x] **Quick Voice Playground & Waterfall HUD (`:8090`)**: Embedded Vue 3 console (`rust-embed`, HA Ingress compatible) with zero-HA hold-to-talk testing (ASR → SpeakerID → Kokoro playback → ms waterfall), real-time SVG waveforms, rejection tags, and 1-click browser microphone voiceprint enrollment.
+- [x] **Quick Voice Playground & Waterfall HUD (`:8090`)**: Embedded Vue 3 console (`rust-embed`, HA Ingress compatible) with zero-HA hold-to-talk testing (ASR → SpeakerID → Kokoro playback → ms waterfall), loudness/chime controls, interactive **Voiceprint Gate Live Simulator** (Cosine vs Threshold meter), live diagnostics panel, real-time SVG waveforms, rejection tags, and 1-click browser microphone voiceprint enrollment.
 - [x] **Clean-Room Open Licensing**: Commercial-friendly weights only (`Whisper int8` MIT, `Kokoro-82M` Apache-2.0, `NeMo TitaNet` Apache-2.0, `Silero VAD` MIT, `SenseVoice-Small` FunASR-1.1/Apache-2.0 export, `Parakeet-TDT-0.6B-v3` CC-BY-4.0) — strictly zero `CC-BY-NC-ND` (`ST-CMDS`/`RAMC`) weights.
 - [x] **Semantic Turn-Taking Extension**: Pure-Rust `tract-onnx` plug-in for Apache-2.0 `zzq980308/openturn-zh-onnx` (with bounded grace hold and prosodic fallback) to prevent premature cutoffs when speakers pause mid-sentence.
 - [x] **1-Click Home Assistant Add-on & Multi-Arch GHCR**: Official Add-on manifest (`amd64` + `aarch64` with Sidebar Ingress) plus prebuilt `linux/amd64` & `linux/arm64` containers for Raspberry Pi 5, Intel N100, and home NAS boxes.
@@ -118,10 +120,10 @@ curl http://127.0.0.1:8090/v1/models
 curl -X POST http://127.0.0.1:8090/v1/audio/transcriptions \
   -F "file=@sample.wav" -F "model=whisper-1" -F "language=en" -D -
 
-# Synthesize Kokoro-82M speech (WAV or raw 24 kHz PCM)
+# Synthesize Kokoro-82M speech (WAV or raw 24 kHz PCM, with optional loudness norm, gain & chime)
 curl -X POST http://127.0.0.1:8090/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d '{"model":"tts-1","input":"Hello from wyoming-one!","voice":"kokoro-en-heart","speed":1.0,"response_format":"wav"}' \
+  -d '{"model":"tts-1","input":"Hello from wyoming-one!","voice":"kokoro-en-heart","speed":1.0,"normalize":"peak","gain_db":3.0,"chime":true,"response_format":"wav"}' \
   --output reply.wav
 ```
 
@@ -178,9 +180,9 @@ Download the standalone binary from [GitHub Releases](https://github.com/joey-zh
 
 ```bash
 # Example for Linux x86_64 (use linux-aarch64 for Raspberry Pi 5 / ARM64)
-curl -fLO https://github.com/joey-zhou/wyoming-one/releases/latest/download/wyoming-one-v0.2.0-linux-x86_64.tar.gz
-tar -xzf wyoming-one-v0.2.0-linux-x86_64.tar.gz
-cd wyoming-one-v0.2.0-linux-x86_64
+curl -fLO https://github.com/joey-zhou/wyoming-one/releases/latest/download/wyoming-one-v0.3.0-linux-x86_64.tar.gz
+tar -xzf wyoming-one-v0.3.0-linux-x86_64.tar.gz
+cd wyoming-one-v0.3.0-linux-x86_64
 ./wyoming-one pull-models
 ./wyoming-one serve
 ```
@@ -242,7 +244,8 @@ wyoming-one/
 
 - **v0.1.0 (Released)**: Unified Wyoming `:10400` + HA 2026.12 Voice Support `:10900`, `1+1+1` Clean-Room CPU ONNX core (Whisper int8 + Kokoro-82M + NeMo TitaNet), embedded Vue 3 millisecond waterfall & mic enrollment HUD (`:8090` + Ingress), `tract-onnx` semantic turn-taking hook, Home Assistant Add-on, and native `amd64`/`arm64` GHCR images.
 - **v0.2.0 (Released)**: 29 MB drop-in OpenAI Audio Server (`/v1/models`, `/v1/audio/transcriptions`, `/v1/audio/speech` with optional `X-Speaker-*` headers), selectable Clean-Room ASR profiles (`--asr-profile whisper|sensevoice|parakeet`), `1.5s` post-wake no-speech grace (`app-voice-support` PR #51), and browser **Quick Voice Playground** for zero-HA testing.
-- **v0.3 (Multi-Satellite Smart Routing)**: Room-aware wake arbitration across multiple ESP32-S3 / Voice PE satellites, streaming partial ASR transcripts, and customizable voiceprint automation webhooks.
+- **v0.3.0 (Released)**: Peak/RMS loudness normalization + soft-clipper & built-in/custom WAV chimes (`GET /api/chime`, OpenAI `/v1/audio/speech` `normalize`/`gain_db`/`chime`), per-pipeline timeouts & circuit breakers with structured `GET /api/diagnostics`, and Vue 3 **Voiceprint Gate Live Simulator**.
+- **v0.4 (Multi-Satellite Smart Routing)**: Room-aware wake arbitration across multiple ESP32-S3 / Voice PE satellites, streaming partial ASR transcripts, and customizable voiceprint automation webhooks.
 
 ---
 

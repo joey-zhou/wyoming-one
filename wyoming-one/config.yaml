@@ -1,5 +1,5 @@
 name: wyoming-one
-version: "0.2.0"
+version: "0.3.0"
 slug: wyoming_one
 description: >-
   29 MB single-binary Rust CPU ONNX voice engine — Drop-in Wyoming (:10400),
@@ -38,6 +38,13 @@ options:
   turn_grace_ms: 1200
   asr_language: ""
   default_tts_sid: 3
+  tts_normalize: peak
+  tts_target_dbfs: -1.5
+  tts_gain_db: 0.0
+  chime_enabled: false
+  chime_wake_wav: ""
+  chime_response_wav: ""
+  inference_timeout_secs: 30
   restricted_keywords: "unlock,open the door,open front door,open garage,disarm,disable alarm,开锁,解锁,打开门锁,撤防"
 schema:
   auto_pull_models: bool
@@ -51,4 +58,11 @@ schema:
   turn_grace_ms: int(200,4000)
   asr_language: str?
   default_tts_sid: int(0,52)
+  tts_normalize: list(off|peak|rms)
+  tts_target_dbfs: float(-36.0,-0.1)
+  tts_gain_db: float(-24.0,24.0)
+  chime_enabled: bool
+  chime_wake_wav: str?
+  chime_response_wav: str?
+  inference_timeout_secs: int(1,300)
   restricted_keywords: str?

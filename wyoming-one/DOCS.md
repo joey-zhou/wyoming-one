@@ -21,4 +21,7 @@ Single-binary Rust CPU ONNX voice engine unifying **Wyoming (`:10400`)**, **Home
 - `onnx_threads`: CPU threads allocated per ONNX session (recommended `2` on Raspberry Pi 5 / N100).
 - `keep_warm`: Keep all ONNX sessions resident simultaneously (`false` by default to keep steady-state RAM well under 200 MB).
 - `semantic_turn`: Hold mid-sentence hesitation pauses before firing `stt-vad-end` (supports `zzq980308/openturn-zh-onnx` placed in `/data/models/turn`).
+- `tts_normalize` / `tts_target_dbfs` / `tts_gain_db`: Peak/RMS loudness normalization and soft-clipper gain boost for quiet voice satellites (also exposed per request on `POST /v1/audio/speech`).
+- `chime_enabled` / `chime_wake_wav` / `chime_response_wav`: Built-in synthesized earcons or custom WAV chimes previewable at `GET /api/chime?kind=wake|response|error`.
+- `inference_timeout_secs`: Per-call ONNX timeout and circuit breaker protection surfaced in `GET /api/diagnostics`.
 - `restricted_keywords`: Comma-separated phrases blocked for `Child` and `Guest` speakers (e.g. door locks, alarm disarming).

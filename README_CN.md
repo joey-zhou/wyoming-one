@@ -25,7 +25,7 @@
 ---
 
 > **独立社区项目声明**：`wyoming-one` 是面向 Home Assistant `2026.12` 与 Open Home Foundation `Wyoming` / `Voice Support` 协议打造的**独立开源本地语音引擎**，非 Nabu Casa 或 Open Home Foundation 官方项目。  
-> **正式发布 `v0.2.0`**：升级为 **29 MB Drop-in Wyoming + OpenAI 音频引擎**！在 `:8090` 同端口新增 OpenAI 兼容 `GET /v1/models`、`POST /v1/audio/transcriptions` 与 `POST /v1/audio/speech` 接口，新增可选 Clean-Room 高速 ASR 档位（`--asr-profile whisper|sensevoice|parakeet`），同步对齐上游 `OHF-Voice/app-voice-support` PR #51 将唤醒后默认无话宽限设为 **`1.5s`**，并上线浏览器 **Quick Voice Playground** 零 HA 一键语音测试台。默认 `whisper` 档位稳态 RSS 维持 **29 MB**（空载 15.8 MB）。
+> **正式发布 `v0.3.0`**：直击上游卫星高频痛点（`OHF-Voice/linux-voice-assistant` `#290`、`#747`、`#765`）！新增纯 Rust **峰值/RMS 响度归一化 + 软限幅防爆音**与**内置/自定义 WAV 提示音**（全面打通 Wyoming 与 OpenAI `/v1/audio/speech`），为 STT/TTS/声纹子管道加上**超时熔断与结构化 `GET /api/diagnostics` 自检**，并升级 Vue 3 测试台 **Voiceprint Gate Live Simulator（声纹门控实时模拟仪表）**。默认 `whisper` 档位稳态 RSS 维持 **29 MB**（空载 15.8 MB）。
 
 ## 为什么需要 `wyoming-one`？
 
@@ -88,11 +88,13 @@ flowchart LR
 
 ## 核心特性
 
-- [x] **OpenAI 兼容音频后端（`:8090/v1`）**：同端口暴露 `GET /v1/models`、`POST /v1/audio/transcriptions`（支持 multipart WAV/PCM、`language`、JSON/text/verbose_json 及可选 `X-Speaker-*` 声纹角色响应头）和 `POST /v1/audio/speech`（Kokoro-82M 返回 WAV/PCM，支持 `voice` / `speed`），内置 CORS 供 Open WebUI / LibreChat / `omi-ai` / SillyTavern 一行 URL 直连。
+- [x] **OpenAI 兼容音频后端（`:8090/v1`）**：同端口暴露 `GET /v1/models`、`POST /v1/audio/transcriptions`（支持 multipart WAV/PCM、`language`、JSON/text/verbose_json 及可选 `X-Speaker-*` 声纹角色响应头）和 `POST /v1/audio/speech`（Kokoro-82M 返回 WAV/PCM，支持 `voice` / `speed` / `normalize` / `target_dbfs` / `gain_db` / `chime`），内置 CORS 供 Open WebUI / LibreChat / `omi-ai` / SillyTavern 一行 URL 直连。
+- [x] **响度归一化与自定义提示音**：纯 Rust 峰值/RMS 响度归一化与平滑软限幅（解决卫星播报过小且防爆音），支持合成或自定义 WAV 唤醒确认音与播报前导提示音（`GET /api/chime`）。
+- [x] **子管道超时熔断与自检诊断**：为 ASR / TTS / 声纹配置超时隔离、熔断保护、静音/采样率校验与结构化 `GET /api/diagnostics` 报告，单次异常绝不拖死 Wyoming TCP 长连接。
 - [x] **双协议原生一体兼容**：单进程同时提供 Wyoming TCP（`:10400`）STT/TTS 服务与 Home Assistant `2026.12` Voice Support（`:10900`）`/info`、`/run`、`/health` 接口，对齐上游 `OHF-Voice/app-voice-support` PR #51 将默认唤醒后无话宽限设为 **`1.5s`**（`stt-vad-waiting`）。
 - [x] **多档 Clean-Room 高速 ASR**：支持 `--asr-profile whisper`（默认 `<200 MB` 内存）、`sensevoice`（极速中英日韩粤 int8）与 `parakeet`（极速英文与 24 种欧洲语言 TDT），按子目录隔离互不覆盖。
 - [x] **家庭声纹角色门禁**：本地比对已录入声纹（`Admin` / `Member` / `Child` / `Guest`），在意图进入 Home Assistant 前自动拦截访客/儿童触发开锁、撤防等敏感动作。
-- [x] **Quick Voice Playground 与毫秒瀑布台（`:8090`）**：通过 `rust-embed` 内嵌 Vue 3 调试台（兼容 HA Ingress），支持浏览器零 HA 按住说话一键体验 ASR 转写 + 声纹角色判定 + Kokoro 合成回放 + 毫秒瀑布图，并支持一键录声纹。
+- [x] **Quick Voice Playground 与毫秒瀑布台（`:8090`）**：通过 `rust-embed` 内嵌 Vue 3 调试台（兼容 HA Ingress），支持浏览器零 HA 按住说话一键体验 ASR 转写 + 声纹角色判定 + Kokoro 合成回放 + 响度/提示音试听 + **声纹门控实时模拟仪表（Cosine vs 阈值线与拦截卡片）** + 实时自检面板与毫秒瀑布图，并支持一键录声纹。
 - [x] **Clean-Room 许可洁净**：严格选用允许商用的开源权重（`Whisper int8` MIT、`Kokoro-82M` Apache-2.0、`NeMo TitaNet` Apache-2.0、`Silero VAD` MIT、`SenseVoice-Small` FunASR-1.1/Apache-2.0 导出、`Parakeet-TDT-0.6B-v3` CC-BY-4.0），零 `CC-BY-NC-ND`（`ST-CMDS`/`RAMC`）污染。
 - [x] **语义判停扩展**：基于纯 Rust `tract-onnx` 挂接 Apache-2.0 语义判停模型 `zzq980308/openturn-zh-onnx`（带停顿宽限续等与韵律回退），解决说话中途停顿被提前打断的痛点。
 - [x] **一键 Home Assistant Add-on 与多架构镜像**：提供标准 Add-on 仓库清单（`amd64` + `aarch64`，内置侧边栏 Ingress）及开箱即用的 GHCR `linux/amd64` / `linux/arm64` 镜像，完美适配树莓派 5、Intel N100 与家用 NAS。
@@ -118,10 +120,10 @@ curl http://127.0.0.1:8090/v1/models
 curl -X POST http://127.0.0.1:8090/v1/audio/transcriptions \
   -F "file=@sample.wav" -F "model=whisper-1" -F "language=zh" -D -
 
-# 调用 Kokoro-82M 合成 WAV 或原始 24 kHz PCM
+# 调用 Kokoro-82M 合成 WAV 或原始 24 kHz PCM（支持按需归一化、增益与前导提示音）
 curl -X POST http://127.0.0.1:8090/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d '{"model":"tts-1","input":"你好，我是本地语音引擎。","voice":"kokoro-zh-xiaobei","speed":1.0,"response_format":"wav"}' \
+  -d '{"model":"tts-1","input":"你好，我是本地语音引擎。","voice":"kokoro-zh-xiaobei","speed":1.0,"normalize":"peak","gain_db":3.0,"chime":true,"response_format":"wav"}' \
   --output reply.wav
 ```
 
@@ -178,9 +180,9 @@ docker compose up -d --build
 
 ```bash
 # Linux x86_64 示例（树莓派 5 / ARM64 请换为 linux-aarch64）
-curl -fLO https://github.com/joey-zhou/wyoming-one/releases/latest/download/wyoming-one-v0.2.0-linux-x86_64.tar.gz
-tar -xzf wyoming-one-v0.2.0-linux-x86_64.tar.gz
-cd wyoming-one-v0.2.0-linux-x86_64
+curl -fLO https://github.com/joey-zhou/wyoming-one/releases/latest/download/wyoming-one-v0.3.0-linux-x86_64.tar.gz
+tar -xzf wyoming-one-v0.3.0-linux-x86_64.tar.gz
+cd wyoming-one-v0.3.0-linux-x86_64
 ./wyoming-one pull-models
 ./wyoming-one serve
 ```
@@ -242,7 +244,8 @@ wyoming-one/
 
 - **v0.1.0（已发布）**：打通 Wyoming `:10400` + HA 2026.12 Voice Support `:10900`、`1+1+1` Clean-Room 纯 CPU ONNX 引擎（Whisper int8 + Kokoro-82M + NeMo TitaNet）、内嵌 Vue 3 实时波形毫秒瀑布与录声纹台（`:8090` + Ingress）、`tract-onnx` 语义判停挂接、Home Assistant Add-on 封装与原生 `amd64`/`arm64` GHCR 镜像。
 - **v0.2.0（已发布）**：升级为 29 MB 开箱即用 OpenAI 音频后端（`/v1/models`、`/v1/audio/transcriptions`、`/v1/audio/speech` 及可选 `X-Speaker-*` 响应头），新增 Clean-Room 高速 ASR 档位（`--asr-profile whisper|sensevoice|parakeet`），对齐上游 PR #51 将默认无话宽限设为 `1.5s`，并上线浏览器 **Quick Voice Playground** 零 HA 一键语音测试台。
-- **v0.3（多卫星协同路由）**：多台 ESP32-S3 / Voice PE 同屋唤醒仲裁、流式增量转写输出与自定义声纹身份自动化 Webhook。
+- **v0.3.0（已发布）**：新增峰值/RMS 响度归一化与软限幅防爆音、内置/自定义 WAV 提示音（`GET /api/chime` 及 `/v1/audio/speech` 的 `normalize`/`gain_db`/`chime`），新增子管道超时熔断与结构化 `GET /api/diagnostics` 自检报告，并上线 Vue 3 **声纹门控实时模拟仪表**。
+- **v0.4（多卫星协同路由）**：多台 ESP32-S3 / Voice PE 同屋唤醒仲裁、流式增量转写输出与自定义声纹身份自动化 Webhook。
 
 ---
 

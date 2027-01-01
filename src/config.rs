@@ -3,6 +3,8 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use crate::audio::LoudnessMode;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Selectable Clean-Room ASR model profile (`--asr-profile` / `WYOMING_ONE_ASR_PROFILE`).
@@ -69,6 +71,20 @@ pub struct Config {
     pub default_tts_sid: i32,
     /// Default Kokoro speaking speed multiplier.
     pub default_tts_speed: f32,
+    /// Loudness normalization mode applied to TTS and chime playback (`off`, `peak`, or `rms`).
+    pub tts_normalize_mode: LoudnessMode,
+    /// Target peak/RMS loudness level in dBFS when normalization is enabled.
+    pub tts_target_dbfs: f32,
+    /// Manual post-normalization output gain adjustment in dB (`-24.0..=24.0`).
+    pub tts_gain_db: f32,
+    /// Prepend a synthesized or custom WAV cue before Wyoming TTS playback when enabled.
+    pub chime_enabled: bool,
+    /// Optional custom WAV file replacing the synthesized wake confirmation chime.
+    pub chime_wake_wav: Option<PathBuf>,
+    /// Optional custom WAV file replacing the synthesized response prompt chime.
+    pub chime_response_wav: Option<PathBuf>,
+    /// Per-call ONNX inference timeout (seconds) preventing stalled jobs from wedging connections.
+    pub inference_timeout_secs: u64,
     /// Active Clean-Room ASR model profile (`whisper`, `sensevoice`, or `parakeet`).
     pub asr_profile: AsrProfile,
     /// Optional explicit language hint for ASR ("zh", "en", or empty for auto).
@@ -116,6 +132,13 @@ impl Default for Config {
             idle_unload_secs: 20,
             default_tts_sid: 0,
             default_tts_speed: 1.0,
+            tts_normalize_mode: LoudnessMode::Peak,
+            tts_target_dbfs: -1.5,
+            tts_gain_db: 0.0,
+            chime_enabled: false,
+            chime_wake_wav: None,
+            chime_response_wav: None,
+            inference_timeout_secs: 30,
             asr_profile: AsrProfile::Whisper,
             asr_language: String::new(),
             no_speech_grace_ms: 1_500,
@@ -193,6 +216,36 @@ impl Config {
         }
         if let Some(speed) = parse_env::<f32>("WYOMING_ONE_TTS_SPEED") {
             cfg.default_tts_speed = speed.clamp(0.5, 2.0);
+        }
+        if let Ok(v) = env::var("WYOMING_ONE_TTS_NORMALIZE") {
+            if let Ok(mode) = LoudnessMode::from_str(&v) {
+                cfg.tts_normalize_mode = mode;
+            }
+        }
+        if let Some(target) = parse_env::<f32>("WYOMING_ONE_TTS_TARGET_DBFS") {
+            cfg.tts_target_dbfs = target.clamp(-36.0, -0.1);
+        }
+        if let Some(gain) = parse_env::<f32>("WYOMING_ONE_TTS_GAIN_DB") {
+            cfg.tts_gain_db = gain.clamp(-24.0, 24.0);
+        }
+        if let Ok(v) = env::var("WYOMING_ONE_CHIME_ENABLED") {
+            cfg.chime_enabled =
+                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = env::var("WYOMING_ONE_CHIME_WAKE_WAV") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.chime_wake_wav = Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(v) = env::var("WYOMING_ONE_CHIME_RESPONSE_WAV") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.chime_response_wav = Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(secs) = parse_env::<u64>("WYOMING_ONE_INFERENCE_TIMEOUT_SECS") {
+            cfg.inference_timeout_secs = secs.clamp(1, 300);
         }
         if let Ok(v) = env::var("WYOMING_ONE_ASR_PROFILE") {
             if let Ok(profile) = AsrProfile::from_str(&v) {

@@ -32,6 +32,27 @@ configuration:
   default_tts_sid:
     name: Default Kokoro speaker ID
     description: Kokoro-82M voice ID (3 = af_heart EN, 11 = am_adam EN, 45 = zf_xiaobei ZH).
+  tts_normalize:
+    name: TTS loudness normalization
+    description: peak (default, safe headroom), rms (louder consistent speech), or off.
+  tts_target_dbfs:
+    name: Target loudness (dBFS)
+    description: Target peak or RMS level in dBFS when loudness normalization is enabled (default -1.5).
+  tts_gain_db:
+    name: Output gain adjustment (dB)
+    description: Extra manual gain (-24 to +24 dB) passed through the soft-clipper to prevent clipping.
+  chime_enabled:
+    name: Prepend response chime
+    description: Play a synthesized or custom WAV earcon cue before Wyoming TTS playback.
+  chime_wake_wav:
+    name: Custom wake chime WAV path
+    description: Optional local WAV file path replacing the built-in wake confirmation chime.
+  chime_response_wav:
+    name: Custom response chime WAV path
+    description: Optional local WAV file path replacing the built-in response prompt chime.
+  inference_timeout_secs:
+    name: Inference timeout (seconds)
+    description: Maximum runtime per ONNX call before tripping timeout recovery (default 30s).
   restricted_keywords:
     name: Restricted action keywords
     description: Comma-separated phrases blocked when spoken by Guest or Child voices.

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,8 +16,8 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::audio::{
-    decode_pcm_to_16k_mono, decode_wav_bytes_to_16k_mono, encode_wav_pcm16, waveform_peaks,
-    TARGET_SAMPLE_RATE,
+    decode_pcm_to_16k_mono, decode_wav_bytes_to_16k_mono, encode_wav_pcm16, load_chime_pcm16,
+    normalize_pcm16_le, waveform_peaks, ChimeKind, LoudnessMode, TARGET_SAMPLE_RATE,
 };
 use crate::config::AsrProfile;
 use crate::hud::HudState;
@@ -45,6 +46,14 @@ struct SpeechRequest {
     response_format: Option<String>,
     #[serde(default)]
     speed: Option<f32>,
+    #[serde(default)]
+    normalize: Option<String>,
+    #[serde(default)]
+    target_dbfs: Option<f32>,
+    #[serde(default)]
+    gain_db: Option<f32>,
+    #[serde(default)]
+    chime: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -137,7 +146,7 @@ fn attach_cors_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static(
-            "X-Speaker-Name, X-Speaker-Role, X-Speaker-Score, X-Speaker-Authorized, X-Speaker-Reason, X-Sample-Rate, X-Audio-Channels, X-TTS-Ms, X-TTS-TTFB-Ms",
+            "X-Speaker-Name, X-Speaker-Role, X-Speaker-Score, X-Speaker-Authorized, X-Speaker-Reason, X-Sample-Rate, X-Audio-Channels, X-TTS-Ms, X-TTS-TTFB-Ms, X-Loudness-Mode, X-Gain-Db, X-Chime-Applied",
         ),
     );
 }
@@ -328,6 +337,7 @@ async fn create_transcription(
             }
             Err(err) => {
                 let dur = spk_t0.elapsed().as_millis() as u64;
+                let detail = err.to_string();
                 let guest = SpeakerMatch {
                     speaker_id: None,
                     speaker_name: "Guest".to_string(),
@@ -341,14 +351,14 @@ async fn create_transcription(
                     spk_start,
                     dur,
                     StageStatus::Error,
-                    Some(err.clone()),
+                    Some(detail.clone()),
                 );
                 stages.push(StageTiming {
                     stage: "SpeakerID".to_string(),
                     start_ms: spk_start,
                     duration_ms: dur,
                     status: StageStatus::Error,
-                    detail: Some(err),
+                    detail: Some(detail),
                 });
                 Some(guest)
             }
@@ -378,18 +388,38 @@ async fn create_transcription(
             });
             text
         }
+        Err(err) if err.code == "AUDIO_SILENT" => {
+            let dur = asr_t0.elapsed().as_millis() as u64;
+            let detail = err.to_string();
+            trace.push_stage(
+                "ASR",
+                asr_start,
+                dur,
+                StageStatus::Skipped,
+                Some(detail.clone()),
+            );
+            stages.push(StageTiming {
+                stage: "ASR".to_string(),
+                start_ms: asr_start,
+                duration_ms: dur,
+                status: StageStatus::Skipped,
+                detail: Some(detail),
+            });
+            String::new()
+        }
         Err(err) => {
             let dur = asr_t0.elapsed().as_millis() as u64;
+            let detail = err.to_string();
             warn!(%err, "OpenAI transcription ASR failed");
-            trace.set_verdict("ERROR", Some(err.clone()));
-            trace.push_stage("ASR", asr_start, dur, StageStatus::Error, Some(err.clone()));
+            trace.set_verdict("ERROR", Some(detail.clone()));
+            trace.push_stage("ASR", asr_start, dur, StageStatus::Error, Some(detail));
             state.traces.record(trace.finish());
             return openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                err,
+                err.message,
                 "server_error",
                 None,
-                "asr_error",
+                err.code,
             );
         }
     };
@@ -484,6 +514,31 @@ async fn create_speech(
         );
     }
 
+    let norm_mode = match req.normalize.as_deref() {
+        Some(raw) => match LoudnessMode::from_str(raw) {
+            Ok(m) => m,
+            Err(msg) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    msg,
+                    "invalid_request_error",
+                    Some("normalize"),
+                    "invalid_normalize_mode",
+                );
+            }
+        },
+        None => state.config.tts_normalize_mode,
+    };
+    let target_dbfs = req
+        .target_dbfs
+        .unwrap_or(state.config.tts_target_dbfs)
+        .clamp(-36.0, -0.1);
+    let gain_db = req
+        .gain_db
+        .unwrap_or(state.config.tts_gain_db)
+        .clamp(-24.0, 24.0);
+    let chime_enabled = req.chime.unwrap_or(state.config.chime_enabled);
+
     let mut trace = TraceBuilder::start("openai", Some("http-api".to_string()));
     trace.set_transcript(&text);
     let tts_start = trace.elapsed_ms();
@@ -508,52 +563,98 @@ async fn create_speech(
         pcm_bytes.extend_from_slice(&chunk.pcm16_le);
     }
 
-    let synth_res = synth_task
-        .await
-        .map_err(|e| format!("TTS task join error: {e}"))
-        .and_then(|r| r);
+    let synth_res = synth_task.await;
     let total_tts_ms = t0.elapsed().as_millis() as u64;
     let first_ms = ttfb_ms.unwrap_or(total_tts_ms);
 
     let sample_rate = match synth_res {
-        Ok((sr, samples)) => {
+        Ok(Ok((sr, samples))) => {
             trace.push_stage(
                 "TTS",
                 tts_start,
                 total_tts_ms,
                 StageStatus::Ok,
                 Some(format!(
-                    "Kokoro {sr}Hz TTFB={first_ms}ms ({samples} samples)"
+                    "Kokoro {sr}Hz TTFB={first_ms}ms norm={norm_mode}{}{} ({samples} samples)",
+                    if gain_db.abs() > 0.01 {
+                        format!(" {gain_db:+.1}dB")
+                    } else {
+                        String::new()
+                    },
+                    if chime_enabled { " +chime" } else { "" }
                 )),
             );
             state.traces.record(trace.finish());
             sr
         }
-        Err(err) => {
+        Ok(Err(err)) => {
+            let detail = err.to_string();
             warn!(%err, "OpenAI speech Kokoro TTS failed");
-            trace.set_verdict("ERROR", Some(err.clone()));
+            trace.set_verdict("ERROR", Some(detail.clone()));
             trace.push_stage(
                 "TTS",
                 tts_start,
                 total_tts_ms,
                 StageStatus::Error,
-                Some(err.clone()),
+                Some(detail),
             );
             state.traces.record(trace.finish());
             return openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                err,
+                err.message,
                 "server_error",
                 None,
-                "tts_error",
+                err.code,
+            );
+        }
+        Err(join_err) => {
+            let msg = format!("TTS task join error: {join_err}");
+            warn!(%msg, "OpenAI speech Kokoro TTS task failed");
+            trace.set_verdict("ERROR", Some(msg.clone()));
+            trace.push_stage(
+                "TTS",
+                tts_start,
+                total_tts_ms,
+                StageStatus::Error,
+                Some(msg.clone()),
+            );
+            state.traces.record(trace.finish());
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                msg,
+                "server_error",
+                None,
+                "WORKER_PANIC",
             );
         }
     };
 
+    // Normalize the complete utterance together so sentence endings stay level without sudden jumps.
+    let leveled_speech = normalize_pcm16_le(&pcm_bytes, norm_mode, target_dbfs, gain_db, 18.0);
+    let mut final_pcm = Vec::with_capacity(leveled_speech.len());
+    let mut chime_applied = false;
+    if chime_enabled {
+        match load_chime_pcm16(
+            state.config.chime_response_wav.as_deref(),
+            ChimeKind::Response,
+            sample_rate,
+            norm_mode,
+            target_dbfs,
+            gain_db,
+        ) {
+            Ok(chime_pcm) => {
+                final_pcm.extend_from_slice(&chime_pcm);
+                chime_applied = true;
+            }
+            Err(err) => warn!(%err, "skipping response chime for /v1/audio/speech"),
+        }
+    }
+    final_pcm.extend_from_slice(&leveled_speech);
+
     let (mime, payload) = if fmt == "pcm" {
-        ("audio/pcm", pcm_bytes)
+        ("audio/pcm", final_pcm)
     } else {
-        ("audio/wav", encode_wav_pcm16(&pcm_bytes, sample_rate))
+        ("audio/wav", encode_wav_pcm16(&final_pcm, sample_rate))
     };
 
     Response::builder()
@@ -563,6 +664,12 @@ async fn create_speech(
         .header("X-Audio-Channels", "1")
         .header("X-TTS-Ms", total_tts_ms.to_string())
         .header("X-TTS-TTFB-Ms", first_ms.to_string())
+        .header("X-Loudness-Mode", norm_mode.as_str())
+        .header("X-Gain-Db", format!("{gain_db:.1}"))
+        .header(
+            "X-Chime-Applied",
+            if chime_applied { "true" } else { "false" },
+        )
         .body(Body::from(payload))
         .expect("speech response")
 }
@@ -892,6 +999,34 @@ mod tests {
         s2.read_to_string(&mut resp2).await.expect("read speech");
         assert!(resp2.contains("400 Bad Request"));
         assert!(resp2.contains("unsupported_response_format"));
+
+        let mut s3 = TcpStream::connect(addr).await.expect("connect diag");
+        s3.write_all(
+            b"GET /api/diagnostics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("write diag");
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).await.expect("read diag");
+        assert!(resp3.contains("200 OK"));
+        let diag_json: serde_json::Value =
+            serde_json::from_str(resp3.split("\r\n\r\n").nth(1).expect("diag body"))
+                .expect("valid diag json");
+        assert_eq!(
+            diag_json["pipelines"].as_array().expect("pipelines").len(),
+            3
+        );
+        assert!(diag_json["audio_config"]["tts_normalize_mode"].is_string());
+
+        let mut s4 = TcpStream::connect(addr).await.expect("connect chime");
+        s4.write_all(b"GET /api/chime?kind=wake&gain_db=3 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write chime");
+        let mut resp4 = Vec::new();
+        s4.read_to_end(&mut resp4).await.expect("read chime");
+        let split_at = find_subslice(&resp4, b"\r\n\r\n", 0).expect("header split") + 4;
+        assert!(String::from_utf8_lossy(&resp4[..split_at]).contains("200 OK"));
+        assert!(resp4[split_at..].starts_with(b"RIFF"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
